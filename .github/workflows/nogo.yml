@@ -1,0 +1,51 @@
+# Runs the nogo static analysis tests. See tools/nogo.
+name: Nogo
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - master
+      - "release/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  nogo-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    # The Bazel output base takes about 35 GB, more than the free space on
+    # the root disk. Put it on the larger /mnt disk. Stop if that disk is
+    # missing or small, because the build would otherwise fail much later
+    # with ENOSPC.
+    - name: Create the Bazel cache directory on /mnt
+      run: |
+        df -h / /mnt
+        if ! mountpoint -q /mnt; then
+          echo "::error::/mnt is not a separate disk"
+          exit 1
+        fi
+        avail_gb="$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)"
+        if [ "${avail_gb}" -lt 40 ]; then
+          echo "::error::/mnt has ${avail_gb} GB free; at least 40 GB is necessary"
+          exit 1
+        fi
+        sudo mkdir -p /mnt/bazel-cache
+        sudo chown "$(id -u):$(id -g)" /mnt/bazel-cache
+
+    - name: Run nogo tests
+      run: make nogo-tests BAZEL_CACHE=/mnt/bazel-cache/
+
+    - name: Show disk usage
+      if: always()
+      run: df -h / /mnt
