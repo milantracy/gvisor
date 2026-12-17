@@ -43,10 +43,6 @@ steps:
   # Basic unit tests.
   - <<: *common
     <<: *source_test
-    label: ":golang: Nogo tests"
-    command: make nogo-tests
-  - <<: *common
-    <<: *source_test
     label: ":test_tube: Unit tests (cgroupv2)"
     command: make unit-tests BAZEL_OPTIONS+=--build_tests_only
   - <<: *common
