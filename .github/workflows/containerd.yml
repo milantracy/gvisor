@@ -1,0 +1,69 @@
+# Builds runsc and runs the containerd (crictl) tests in the containerd
+# harness.
+name: Containerd tests
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - master
+      - "release/**"
+      - gha-containerd
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  containerd-tests:
+    name: containerd ${{ matrix.version }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-latest, version: "2.0.14"}
+          - {arch: amd64, runner: ubuntu-latest, version: "2.3.7"}
+          - {arch: amd64, runner: ubuntu-latest, version: "2.4.2"}
+          - {arch: arm64, runner: ubuntu-24.04-arm, version: "2.4.2"}
+          # All versions in one job, so Bazel builds only once.
+          - {arch: amd64, runner: ubuntu-latest, version: "all"}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Show environment
+      run: |
+        uname -a
+        nproc
+        free -g
+        df -h / /tmp
+        stat -fc %T /sys/fs/cgroup
+        docker version --format '{{.Server.Version}}'
+
+    - name: Load images
+      run: >-
+        make load-containerd_harness load-basic_alpine load-basic_python
+        load-basic_busybox load-basic_symlink-resolv load-basic_httpd
+        load-basic_ubuntu
+
+    - name: Build
+      run: make build TARGETS="//:release //test/root:crictl_test"
+
+    - name: Test
+      run: |
+        if [[ "${{ matrix.version }}" == "all" ]]; then
+          make containerd-tests
+        else
+          make containerd-test-${{ matrix.version }}
+        fi
+
+    - name: Show disk usage
+      if: always()
+      run: df -h / /tmp
