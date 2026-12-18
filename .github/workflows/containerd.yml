@@ -47,11 +47,8 @@ jobs:
         stat -fc %T /sys/fs/cgroup
         docker version --format '{{.Server.Version}}'
 
-    # The harness uses iptables-legacy, and it cannot load kernel modules.
-    - name: Load iptables modules
-      run: |
-        sudo modprobe -a ip_tables iptable_nat iptable_filter ip6_tables ip6table_nat ip6table_filter || true
-        lsmod | grep -E 'ip6?table|ip6?_tables' || true
+    - name: Show loaded netfilter modules
+      run: lsmod | grep -E '^(nf_tables|ip6?_tables|ip6?table_nat) ' || true
 
     - name: Load images
       run: >-

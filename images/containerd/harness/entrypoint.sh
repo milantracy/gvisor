@@ -26,10 +26,16 @@ if [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then
     done
 fi
 
-if command -v update-alternatives >/dev/null 2>&1; then
-    update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
-    update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
-fi
+# The container cannot load kernel modules, so use the first iptables backend
+# that the host kernel supports.
+for backend in nft legacy; do
+    if "iptables-${backend}" -t nat -S >/dev/null 2>&1; then
+        update-alternatives --set iptables "/usr/sbin/iptables-${backend}" >/dev/null
+        update-alternatives --set ip6tables "/usr/sbin/ip6tables-${backend}" >/dev/null
+        echo "Using iptables-${backend}" >&2
+        break
+    fi
+done
 
 touch /etc/crictl.yaml 2>/dev/null || true
 
