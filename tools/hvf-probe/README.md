@@ -38,6 +38,7 @@ Some probes have modes; `make run-<probe>` runs each mode in a new process
 | 8 | `handoff` | What does a spin-then-wait hand-off between two host threads cost? No HVF calls. |
 | 9 | `fp_trap` | What does a lazy-FP trap (`CPACR_EL1.FPEN`) taken as a host exit cost? |
 | 10 | `sanity` | Which stage-1 granules, IPA size and IPA granule does HVF support? |
+| 11 | `inguest` | Can code of the host process (this binary, libSystem) run at guest EL1 at its host addresses, as the KVM platform runs the Sentry? What does an EL0 system call cost when EL1 handles it with no exit? |
 
 `probe.c`, `probe.h`, `vectors.S` and `guest_loops.S` are shared: VM setup,
 timing, and the guest code.
