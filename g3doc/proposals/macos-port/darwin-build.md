@@ -407,6 +407,7 @@ the state save, and a hand-off back. Apple M2 Max, 2026-11-07:
 | Spin-then-wait hand-off with vCPU affinity (`os_sync_wait_on_address`) | 6.2-9 µs |
 | Idle vCPU threads block correctly, with the P released | 3.24 µs |
 | Register state in two `hvf.Batch` calls instead of about 140 calls | 2.39 µs |
+| The EL1 stub saves and restores the state in a state page (2026-12-30) | 1.4 µs |
 
 Of the 2.39 µs, `hv_vcpu_run` is about 0.8 µs and the two hand-offs are
 about 0.45 µs. Each call from Go into libSystem costs 13-18 ns of runtime
@@ -416,6 +417,51 @@ about 950 ns with single calls). In the 6.2-9 µs row, a wrong argument
 count made each idle vCPU thread spin on a failing
 `os_sync_wait_on_address`. A raw (P-keeping) wait is also wrong: 12 blocked
 vCPU threads hold all Ps, and the process deadlocks.
+
+### State page
+
+Commit `d56c749ac`. Each vCPU has a state page that the host and the EL1
+stub share. `SP_EL1` of the vCPU points to it. A vector for an exception from
+EL0 saves X0 to X30, `SP_EL0`, the PC and PSTATE, `TPIDR_EL0`, `ESR_EL1`,
+`FAR_EL1`, FPSR, FPCR and Q0 to Q31 to the page, and exits with one HVC. On
+entry, the host copies the application state to the page and sets the PC to
+the restore routine, which makes the TLB flush if the page asks for it,
+loads the state and returns to EL0. A round trip needs 2 register calls
+(PC and PSTATE), where it needed about 130. FP and SIMD state moves in the
+stub at each exit, so lazy FP state is not necessary.
+
+An exit that is not this HVC (a stop from `hv_vcpus_exit`, the vtimer, a
+stage-2 fault) leaves the vCPU at EL0 with the state in the registers. If
+the Sentry needs the state then, the host reads the registers with a batch,
+as before. If the exit stops the vCPU in the save routine, the host enters
+again to let it finish. If it stops the vCPU in the restore routine, the
+host starts the routine again.
+
+The state pages are mapped for EL1 only; `TestStubPagesAccess` checks that
+the application cannot read or write them.
+
+`BenchmarkSyscall`: 2.6 µs before (2.39 µs in November), 1.37 to 1.42 µs
+after. The system call tests give the same result as before: 2993 pass, 0
+fail, 99 skip. Wall time of the workloads of
+`in-guest-sentry-feasibility.md`, median of 4 runs for each build, the
+builds run in turn:
+
+| Workload | Before (s) | After (s) | Change |
+|---|---|---|---|
+| `getpid` | 2.67 | 1.46 | -45% |
+| `py-start` | 0.86 | 0.81 | -5% |
+| `py-http` | 1.92 | 1.72 | -10% |
+| `py-files` | 2.19 | 1.61 | -27% |
+| `py-files-tmpfs` | 1.85 | 1.22 | -34% |
+| `py-readtree` | 0.25 | 0.22 | -10% |
+| `py-sqlite` | 2.82 | 1.88 | -33% |
+| `redis` | 6.43 | 4.82 | -25% |
+| `redis-1c` | 5.87 | 4.38 | -25% |
+| `node-http` | 3.28 | 2.90 | -12% |
+| `go-build` | 4.53 | 4.41 | -3% |
+
+For 9 of the 11 workloads the ranges of the two builds do not overlap. For
+`py-readtree` and `go-build` they overlap, so the change is not shown.
 
 The Go CPU profiler (`-test.cpuprofile`) stops the guest: the vCPU stays in
 `hv_trap` at the first instruction of the flush stub. Without the profiler

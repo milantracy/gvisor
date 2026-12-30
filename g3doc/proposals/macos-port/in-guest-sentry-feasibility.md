@@ -247,7 +247,9 @@ Findings:
     more, and the exit is 0.68 µs of it. The rest is the hand-off and the
     register transfer (`darwin-build.md`). Work on these parts helps each
     system call, also those with host work, and needs no new design. The
-    possible gain of that work is not measured.
+    first such change (the state page, `d56c749ac`) made the workloads 3%
+    to 45% faster; see "State page" in `darwin-build.md`. The table above
+    is from before that change.
 
 Limits of this measurement: one machine, runs of 0.2 s to 7 s, and a simple
 model. The 1 µs limit is an estimate in both directions: a slow call with no

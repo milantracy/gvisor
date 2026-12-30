@@ -98,7 +98,9 @@ Short-term goal (2026-11-07): run a Python program. Reached the same day:
 (threads, subprocess, asyncio, sqlite3, multiprocessing; see
 `darwin-build.md`). With `hvfboot` signed at build time, `python3 -c pass`
 starts in 22 ms (`docker run`: 193 ms). Page tables are released and
-recycled safely. A system call through `Switch` costs 2.39 µs (13.6 µs
+recycled safely. A system call through `Switch` costs 1.4 µs since the state page
+(`d56c749ac`, 2026-12-30; see "State page" in `darwin-build.md`), down from
+2.39 µs (13.6 µs
 before the spin-then-wait hand-off and batched register calls; see
 `darwin-build.md`).
 
@@ -192,7 +194,8 @@ Next steps:
     macOS runs containerd in a Linux VM, so `docker --runtime` cannot use a
     darwin `runsc`.
 
-Lazy FP state is deferred.
+Lazy FP state is not necessary: the EL1 stub saves and restores the FP
+state in the state page.
 
 ## Phase 0 probe plan (done)
 
