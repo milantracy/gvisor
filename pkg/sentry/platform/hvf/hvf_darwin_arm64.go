@@ -43,6 +43,8 @@ const (
 	// stateVA is the VA of the state page of the first vCPU. The state
 	// pages of the other vCPUs follow it.
 	stateVA = stubVA + 0x400000
+	// maxVCPUs is the maximum number of vCPUs of a VM.
+	maxVCPUs = 64
 
 	// maxUserAddress is the end of the TTBR0 half of the VA space.
 	maxUserAddress = 1 << 48
@@ -60,8 +62,13 @@ type HVF struct {
 	// kernel has the TTBR1 page tables, which map the stub page.
 	kernel *pagetables.PageTables
 
-	// vcpus is the pool. It does not change after New.
-	vcpus []*vcpu
+	// vcpus is all vCPUs: first the pool, then the vCPUs that threads can
+	// own. A thread that calls Switch gets its own vCPU while there are
+	// vCPUs left; after that, its Switch goes to a pool thread. pool and
+	// owned are these parts of vcpus. The slices do not change after New.
+	vcpus, pool, owned []*vcpu
+	// ownedNext is the number of vCPUs of owned that are in use.
+	ownedNext atomicbitops.Int32
 
 	// freeSeq changes each time a vCPU becomes free. claimWaiters is the
 	// number of Switches that wait for a free vCPU. Both are accessed
@@ -110,26 +117,27 @@ func newHVF() (*HVF, error) {
 		AccessType: hostarch.ReadExecute,
 		Global:     true,
 	}, uintptr(stubIPA))
-	n := runtime.NumCPU()
-	for i := 0; i < n; i++ {
-		state, stateIPA, err := newStatePage(p.registry)
-		if err != nil {
-			return nil, fmt.Errorf("mapping a state page: %w", err)
-		}
-		v := &vcpu{p: p, state: state, stateVA: stateVA + uint64(i)*hostarch.PageSize}
-		p.kernel.Map(hostarch.Addr(v.stateVA), hostarch.PageSize, pagetables.MapOpts{
+	n := min(runtime.NumCPU(), maxVCPUs)
+	states, err := newStatePages(p.registry, maxVCPUs, func(first int, ipa uint64, length uintptr) {
+		p.kernel.Map(hostarch.Addr(stateVA+uint64(first)*hostarch.PageSize), length, pagetables.MapOpts{
 			AccessType: hostarch.ReadWrite,
 			Global:     true,
-		}, uintptr(stateIPA))
-		p.vcpus = append(p.vcpus, v)
+		}, uintptr(ipa))
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mapping the state pages: %w", err)
 	}
+	for i, state := range states {
+		p.vcpus = append(p.vcpus, &vcpu{p: p, state: state, stateVA: stateVA + uint64(i)*hostarch.PageSize})
+	}
+	p.pool, p.owned = p.vcpus[:n], p.vcpus[n:]
 	p.kernel.MarkReadOnlyShared()
 
 	p.vtimerOffset.Store(currentVTimerOffset())
 	go p.trackVTimerOffset()
 
 	errs := make(chan error, n)
-	for _, v := range p.vcpus {
+	for _, v := range p.pool {
 		go v.loop(errs)
 	}
 	for i := 0; i < n; i++ {
@@ -196,7 +204,7 @@ func (*HVF) SeccompInfo() platform.SeccompInfo {
 
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount.
 func (p *HVF) ConcurrencyCount() int {
-	return len(p.vcpus)
+	return len(p.pool)
 }
 
 // signalInfo returns a SignalInfo for signal sig with code and addr.

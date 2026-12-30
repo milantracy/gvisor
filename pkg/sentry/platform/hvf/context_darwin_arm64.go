@@ -15,6 +15,7 @@
 package hvf
 
 import (
+	"runtime"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -74,6 +75,20 @@ func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *
 	if !c.interrupt.Enable() {
 		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 	}
+	// A thread that owns a vCPU runs the application itself.
+	runtime.LockOSThread()
+	if v := c.p.threadVCPU(c.last); v != nil {
+		c.last = v
+		c.running.Store(v)
+		v.curAS.Store(as)
+		at, err := v.switchTo(c, as, ac)
+		v.curAS.Store(nil)
+		c.running.Store(nil)
+		runtime.UnlockOSThread()
+		c.interrupt.Disable()
+		return &c.info, at, err
+	}
+	runtime.UnlockOSThread()
 	c.req.c, c.req.as, c.req.ac = c, as, ac
 	atomic.StoreUint32(&c.req.done, 0)
 	v := c.p.claim(c.last)

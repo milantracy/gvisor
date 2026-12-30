@@ -24,8 +24,12 @@
 // returns to EL0. An exit for another reason leaves the application
 // registers in the vCPU.
 //
-// vCPUs belong to a fixed pool of threads that are locked to their vCPU.
-// Context.Switch hands the switch to a pool thread.
+// Hypervisor.framework lets only the thread that created a vCPU use it. A
+// thread that calls Context.Switch gets its own vCPU and runs the
+// application itself, while the VM has vCPUs left. After that, Context.Switch
+// hands the switch to a thread of a fixed pool; each pool thread is locked
+// to its vCPU. A vCPU that a thread owns is not released when the thread
+// exits.
 //
 // Application memory is mapped into the IPA space on demand by an
 // ipa.Registry. Stage-1 page tables are in registry-mapped memory. A change

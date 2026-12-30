@@ -52,3 +52,15 @@ func waitOn(addr *uint32, val uint32) {
 func wake(addr *uint32) {
 	syscall_rawSyscall(libc_os_sync_wake_by_address_any_trampoline_addr, uintptr(unsafe.Pointer(addr)), 4, 0)
 }
+
+var libc_pthread_threadid_np_trampoline_addr uintptr
+
+//go:cgo_import_dynamic libc_pthread_threadid_np pthread_threadid_np "/usr/lib/libSystem.B.dylib"
+
+// threadID returns the ID of the calling thread. The system does not use the
+// ID of a thread again for another thread.
+func threadID() uint64 {
+	var tid uint64
+	syscall_rawSyscall(libc_pthread_threadid_np_trampoline_addr, 0, uintptr(unsafe.Pointer(&tid)), 0)
+	return tid
+}

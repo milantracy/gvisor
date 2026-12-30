@@ -34,6 +34,11 @@ type vcpu struct {
 	p  *HVF
 	v  *hvf.VCPU
 	id uint64
+	// pooled is true for a vCPU of the pool.
+	pooled bool
+	// tid is the ID of the thread that owns the vCPU, for a vCPU that is
+	// not in the pool. It is 0 until the vCPU exists.
+	tid atomicbitops.Uint64
 
 	// curAS is the address space that the vCPU runs, or nil.
 	curAS atomic.Pointer[addressSpace]
@@ -71,13 +76,8 @@ type vcpu struct {
 // then runs switch requests.
 func (v *vcpu) loop(errs chan<- error) {
 	runtime.LockOSThread()
-	var err error
-	v.v, err = hvf.NewVCPU()
-	if err == nil {
-		v.id = v.v.ID()
-		v.batch = v.v.NewBatch()
-		err = v.init()
-	}
+	v.pooled = true
+	err := v.create()
 	errs <- err
 	if err != nil {
 		return
@@ -94,6 +94,52 @@ func (v *vcpu) loop(errs chan<- error) {
 		v.p.release(v)
 		r.complete()
 	}
+}
+
+// create creates the vCPU on the calling thread, which must be locked.
+func (v *vcpu) create() error {
+	var err error
+	if v.v, err = hvf.NewVCPU(); err != nil {
+		return err
+	}
+	v.id = v.v.ID()
+	v.batch = v.v.NewBatch()
+	return v.init()
+}
+
+// threadVCPU returns the vCPU that the calling thread owns. It creates the
+// vCPU if the thread has none and a vCPU is left. It returns nil if the
+// thread has no vCPU. last is the vCPU that the caller used before, or nil.
+//
+// Preconditions: The calling goroutine is locked to its thread.
+func (p *HVF) threadVCPU(last *vcpu) *vcpu {
+	tid := threadID()
+	if last != nil && last.tid.Load() == tid {
+		return last
+	}
+	n := min(int(p.ownedNext.Load()), len(p.owned))
+	for _, v := range p.owned[:n] {
+		if v.tid.Load() == tid {
+			return v
+		}
+	}
+	if n == len(p.owned) {
+		return nil
+	}
+	i := int(p.ownedNext.Add(1)) - 1
+	if i >= len(p.owned) {
+		return nil
+	}
+	v := p.owned[i]
+	if err := v.create(); err != nil {
+		// No thread gets a new vCPU after this. The Switches of such
+		// threads go to the pool.
+		log.Warningf("hvf: creating a vCPU for a thread: %v", err)
+		p.ownedNext.Store(int32(len(p.owned)))
+		return nil
+	}
+	v.tid.Store(tid)
+	return v
 }
 
 // init sets the system registers that do not change.

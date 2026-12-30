@@ -244,14 +244,26 @@ func newStubPage(registry *ipa.Registry) (uint64, error) {
 	return stubIPA, nil
 }
 
-// newStatePage maps a state page into the IPA space and returns it with its
-// IPA.
-func newStatePage(registry *ipa.Registry) (*guestState, uint64, error) {
-	mem, stateIPA, err := newGuestPage(registry, ipa.Read|ipa.Write)
+// newStatePages allocates n state pages and maps them into the IPA space. It
+// calls fn for each part of the pages with the index of the first page of
+// the part, the IPA of the part and its length. It returns the state pages.
+func newStatePages(registry *ipa.Registry, n int, fn func(first int, ipa uint64, length uintptr)) ([]*guestState, error) {
+	mem, err := unix.Mmap(-1, 0, n*hostarch.PageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return (*guestState)(unsafe.Pointer(&mem[0])), stateIPA, nil
+	base := uintptr(unsafe.Pointer(&mem[0]))
+	err = registry.Translate(base, uintptr(len(mem)), ipa.Read|ipa.Write, func(addr uintptr, ipa uint64, length uintptr) {
+		fn(int((addr-base)/hostarch.PageSize), ipa, length)
+	})
+	if err != nil {
+		return nil, err
+	}
+	states := make([]*guestState, n)
+	for i := range states {
+		states[i] = (*guestState)(unsafe.Pointer(&mem[i*hostarch.PageSize]))
+	}
+	return states, nil
 }
 
 // fpState returns the floating point state of the application: FPSR at 0,

@@ -51,12 +51,12 @@ func spinFor(addr *uint32, want uint32, d time.Duration) bool {
 // claim returns a free vCPU and marks it as busy. It prefers last, the vCPU
 // that the caller used before.
 func (p *HVF) claim(last *vcpu) *vcpu {
-	if last != nil && atomic.CompareAndSwapUint32(&last.busy, 0, 1) {
+	if last != nil && last.pooled && atomic.CompareAndSwapUint32(&last.busy, 0, 1) {
 		return last
 	}
 	for {
 		seq := atomic.LoadUint32(&p.freeSeq)
-		for _, v := range p.vcpus {
+		for _, v := range p.pool {
 			if atomic.CompareAndSwapUint32(&v.busy, 0, 1) {
 				return v
 			}

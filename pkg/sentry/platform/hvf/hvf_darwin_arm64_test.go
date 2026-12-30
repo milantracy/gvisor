@@ -159,8 +159,29 @@ func (e *testEnv) wantSyscall(t *testing.T, pc uint64) {
 	}
 }
 
+// usePool makes the Switches of the test go to the pool.
+func usePool(t testing.TB, p *HVF) {
+	t.Helper()
+	old := p.ownedNext.Swap(int32(len(p.owned)))
+	owned := p.owned
+	p.owned = nil
+	t.Cleanup(func() {
+		p.owned = owned
+		p.ownedNext.Store(old)
+	})
+}
+
 func TestProgram(t *testing.T) {
+	testProgram(t, newTestEnv(t))
+}
+
+func TestProgramPool(t *testing.T) {
 	e := newTestEnv(t)
+	usePool(t, e.p)
+	testProgram(t, e)
+}
+
+func testProgram(t *testing.T, e *testEnv) {
 	regs := e.regs()
 
 	// A system call.
@@ -381,6 +402,17 @@ func TestPageTablePages(t *testing.T) {
 }
 
 // BenchmarkSyscall measures a system call through Switch.
+func BenchmarkSyscallPool(b *testing.B) {
+	e := newTestEnv(b)
+	usePool(b, e.p)
+	e.regs().Pc = codeAddr + 0x20
+	for b.Loop() {
+		if _, _, err := e.switchTo(b); err != nil {
+			b.Fatalf("Switch: %v", err)
+		}
+	}
+}
+
 func BenchmarkSyscall(b *testing.B) {
 	e := newTestEnv(b)
 	e.regs().Pc = codeAddr + 0x20
