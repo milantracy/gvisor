@@ -254,9 +254,19 @@ it.
 These numbers are for information only. They are not benchmarks with
 statistics.
 
--   The Python HTTP server test was 2.3 times slower than in Docker Desktop
-    on the same Mac (422 against 955 requests/s). Each system call of the
-    application stops the VM, and a stop costs some microseconds.
+-   The Python HTTP server test (`ThreadingHTTPServer`, 32 client threads,
+    3000 requests) gave 3239 requests/s, and Docker Desktop on the same Mac
+    gave about 2640 requests/s (measured on 2026-12-30, with a listen
+    backlog of 128). With the default backlog of 5, the result of this test
+    changes by whole seconds from run to run in `runsc` and in Docker
+    Desktop, because connection attempts are dropped and sent again. An
+    earlier result of this document (422 against 955 requests/s) had that
+    problem.
+-   A Python program that makes 5000 HTTP requests to a server in the same
+    process, one at a time, took 1.40 s. In Docker Desktop it took 1.3 to
+    1.4 s.
+-   Each system call of the application stops the VM. A round trip costs
+    about 1 µs.
 -   Startup of `runsc do` was about 24 ms for busybox and 37 ms for Python
     (median of 20 runs, measured on 2026-11-07).
 
