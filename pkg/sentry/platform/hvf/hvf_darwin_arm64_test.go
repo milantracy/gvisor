@@ -57,6 +57,8 @@ var program = []uint32{
 	0xd538041f, // 0x30: mrs xzr, id_aa64pfr0_el1
 	0xd4000001, // 0x34: svc #0
 	0xd5380026, // 0x38: mrs x6, s3_0_c0_c0_1 (not emulated)
+	0xf9400020, // 0x3c: ldr x0, [x1]
+	0xd4000001, // 0x40: svc #0
 }
 
 const (
@@ -170,7 +172,6 @@ func TestProgram(t *testing.T) {
 
 	// FP and TLS state goes in and comes out.
 	fpsr, fpcr, q := fpState(*e.ac.FloatingPointData())
-	_, _ = fpsr, fpcr
 	binary.LittleEndian.PutUint64(q[0][:], 0x1122334455667788)
 	regs.TPIDR_EL0 = 0xabcd
 	e.wantSyscall(t, codeAddr+0x14)
@@ -204,18 +205,60 @@ func TestProgram(t *testing.T) {
 		t.Errorf("stored value = %d, want 42", got)
 	}
 
-	// An interrupt stops a guest loop.
+	// An interrupt stops a guest loop. All of the application state comes
+	// out as it went in.
+	setState := func() {
+		for i := range regs.Regs {
+			regs.Regs[i] = 0x1000 + uint64(i)
+		}
+		regs.Sp = 0x7ff0
+		regs.Pstate = 0x60000000 // Z and C.
+		regs.TPIDR_EL0 = 0x1234
+		*fpsr, *fpcr = 1<<27, 1<<22 // QC; round towards plus infinity.
+		for i := range q {
+			for j := range q[i] {
+				q[i][j] = byte(i*16 + j)
+			}
+		}
+	}
+	checkState := func(when string, pc uint64) {
+		t.Helper()
+		for i, v := range regs.Regs {
+			if v != 0x1000+uint64(i) {
+				t.Errorf("%s: X%d = %#x, want %#x", when, i, v, 0x1000+uint64(i))
+			}
+		}
+		if regs.Pc != pc || regs.Sp != 0x7ff0 || regs.Pstate != 0x60000000 || regs.TPIDR_EL0 != 0x1234 {
+			t.Errorf("%s: PC %#x, SP %#x, PSTATE %#x, TPIDR_EL0 %#x; want %#x, 0x7ff0, 0x60000000, 0x1234", when, regs.Pc, regs.Sp, regs.Pstate, regs.TPIDR_EL0, pc)
+		}
+		if *fpsr != 1<<27 || *fpcr != 1<<22 {
+			t.Errorf("%s: FPSR %#x, FPCR %#x; want %#x, %#x", when, *fpsr, *fpcr, 1<<27, 1<<22)
+		}
+		for i := range q {
+			for j := range q[i] {
+				if q[i][j] != byte(i*16+j) {
+					t.Errorf("%s: Q%d = %x", when, i, q[i])
+					break
+				}
+			}
+		}
+	}
+	setState()
 	timer := time.AfterFunc(20*time.Millisecond, e.c.Interrupt)
 	defer timer.Stop()
 	if _, _, err := e.switchTo(t); err != platform.ErrContextInterrupt {
 		t.Fatalf("Switch = %v, want ErrContextInterrupt", err)
 	}
-	if regs.Pc != codeAddr+0x1c {
-		t.Errorf("PC after interrupt = %#x, want %#x", regs.Pc, codeAddr+0x1c)
-	}
+	checkState("after interrupt", codeAddr+0x1c)
+
+	// The same for a system call.
+	regs.Pc = codeAddr + 0x20
+	e.wantSyscall(t, codeAddr+0x24)
+	checkState("after system call", codeAddr+0x24)
 
 	// After Unmap, the store faults again: the TLB was invalidated.
 	e.as.Unmap(dataAddr, hostarch.PageSize)
+	regs.Regs[1] = dataAddr
 	regs.Pc = codeAddr + 0x14
 	if info, _, err := e.switchTo(t); err != platform.ErrContextSignal || info.Signo != int32(linux.SIGSEGV) {
 		t.Fatalf("Switch after Unmap = %+v, %v, want SIGSEGV", info, err)
@@ -284,6 +327,25 @@ func (m *ptMemory) inUse() int {
 // TestPageTablePages checks that Unmap returns the page table pages that it
 // frees, and that Release returns all pages of an address space, including
 // the root.
+// The application cannot read or write the stub page or a state page.
+func TestStubPagesAccess(t *testing.T) {
+	e := newTestEnv(t)
+	regs := e.regs()
+	for _, addr := range []uint64{stubVA, stateVA} {
+		for _, pc := range []uint64{codeAddr + 0x14, codeAddr + 0x3c} {
+			regs.Regs[1] = addr
+			regs.Pc = pc
+			info, _, err := e.switchTo(t)
+			if err != platform.ErrContextSignal || info.Signo != int32(linux.SIGSEGV) {
+				t.Errorf("access to %#x at PC %#x: Switch = %+v, %v; want SIGSEGV", addr, pc, info, err)
+			}
+			if regs.Pc != pc {
+				t.Errorf("access to %#x: PC = %#x, want %#x", addr, regs.Pc, pc)
+			}
+		}
+	}
+}
+
 func TestPageTablePages(t *testing.T) {
 	e := newTestEnv(t)
 	fr := e.allocate(t, []byte{1})

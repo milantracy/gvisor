@@ -40,6 +40,9 @@ const (
 	upperBottom = 0xffff000000000000
 	// stubVA is the VA of the stub page in the TTBR1 half.
 	stubVA = 0xfffffffffe000000
+	// stateVA is the VA of the state page of the first vCPU. The state
+	// pages of the other vCPUs follow it.
+	stateVA = stubVA + 0x400000
 
 	// maxUserAddress is the end of the TTBR0 half of the VA space.
 	maxUserAddress = 1 << 48
@@ -107,16 +110,26 @@ func newHVF() (*HVF, error) {
 		AccessType: hostarch.ReadExecute,
 		Global:     true,
 	}, uintptr(stubIPA))
+	n := runtime.NumCPU()
+	for i := 0; i < n; i++ {
+		state, stateIPA, err := newStatePage(p.registry)
+		if err != nil {
+			return nil, fmt.Errorf("mapping a state page: %w", err)
+		}
+		v := &vcpu{p: p, state: state, stateVA: stateVA + uint64(i)*hostarch.PageSize}
+		p.kernel.Map(hostarch.Addr(v.stateVA), hostarch.PageSize, pagetables.MapOpts{
+			AccessType: hostarch.ReadWrite,
+			Global:     true,
+		}, uintptr(stateIPA))
+		p.vcpus = append(p.vcpus, v)
+	}
 	p.kernel.MarkReadOnlyShared()
 
 	p.vtimerOffset.Store(currentVTimerOffset())
 	go p.trackVTimerOffset()
 
-	n := runtime.NumCPU()
 	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
-		v := &vcpu{p: p}
-		p.vcpus = append(p.vcpus, v)
+	for _, v := range p.vcpus {
 		go v.loop(errs)
 	}
 	for i := 0; i < n; i++ {

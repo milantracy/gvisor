@@ -56,8 +56,10 @@ type vcpu struct {
 	ttbr0 uint64
 	// batch holds the register accesses for the next call out of Go.
 	batch *hvf.Batch
-	// esr and far receive ESR_EL1 and FAR_EL1 from batch.
-	esr, far uint64
+	// state is the state page of the vCPU, and stateVA is its guest
+	// address.
+	state   *guestState
+	stateVA uint64
 	// lastASID and lastGen are the address space and generation that the
 	// TLB of the vCPU is valid for.
 	lastASID, lastGen uint64
@@ -116,7 +118,7 @@ func (v *vcpu) init() error {
 		{hvf.SysRegCNTVCTLEL0, 0},
 		{hvf.SysRegMDSCREL1, 0},
 		{hvf.SysRegTPIDRROEL0, 0},
-		{hvf.SysRegSPEL1, 0},
+		{hvf.SysRegSPEL1, v.stateVA},
 		// The MMU goes on last, when the tables are set.
 		{hvf.SysRegSCTLREL1, sctlrEL1},
 	}
@@ -157,41 +159,23 @@ func (v *vcpu) sysReg(r hvf.SysReg) uint64 {
 	return val
 }
 
-// addLoad adds to v.batch the writes that load the application state from
-// ac into the vCPU, except PC and PSTATE. ac must not change until v.batch
-// runs.
-func (v *vcpu) addLoad(ac *arch.Context64) {
-	b := v.batch
+// loadPage copies the application state from ac to the state page, and
+// makes the next entry start at the restore routine.
+func (v *vcpu) loadPage(ac *arch.Context64) {
+	st := v.state
 	regs := &ac.StateData().Regs
-	for i, val := range regs.Regs {
-		b.SetReg(hvf.RegX0+hvf.Reg(i), val)
-	}
-	b.SetSysReg(hvf.SysRegSPEL0, regs.Sp)
-	b.SetSysReg(hvf.SysRegTPIDREL0, regs.TPIDR_EL0)
-	fpsr, fpcr, q := fpState(*ac.FloatingPointData())
-	b.SetReg(hvf.RegFPSR, *fpsr)
-	b.SetReg(hvf.RegFPCR, *fpcr)
-	for i := range q {
-		b.SetSIMDFPReg(i, &q[i])
-	}
+	st.regs = regs.PtraceRegs
+	st.regs.Pstate &^= pstateModeMask | pstateDAIF
+	st.tpidr = regs.TPIDR_EL0
+	copy(st.fp[:], *ac.FloatingPointData())
+	st.flush = 0
+	v.enterAtRestore()
 }
 
-// addSave adds to v.batch the reads that save the application state from
-// the vCPU into ac, except PC and PSTATE.
-func (v *vcpu) addSave(ac *arch.Context64) {
-	b := v.batch
-	regs := &ac.StateData().Regs
-	for i := range regs.Regs {
-		b.Reg(hvf.RegX0+hvf.Reg(i), &regs.Regs[i])
-	}
-	b.SysReg(hvf.SysRegSPEL0, &regs.Sp)
-	b.SysReg(hvf.SysRegTPIDREL0, &regs.TPIDR_EL0)
-	fpsr, fpcr, q := fpState(*ac.FloatingPointData())
-	b.Reg(hvf.RegFPSR, fpsr)
-	b.Reg(hvf.RegFPCR, fpcr)
-	for i := range q {
-		b.SIMDFPReg(i, &q[i])
-	}
+// enterAtRestore makes the next entry start at the restore routine.
+func (v *vcpu) enterAtRestore() {
+	v.batch.SetReg(hvf.RegPC, stubVA+uint64(restoreOffset))
+	v.batch.SetReg(hvf.RegCPSR, pstateEL1h)
 }
 
 // doBatch runs v.batch and empties it.
@@ -200,76 +184,113 @@ func (v *vcpu) doBatch() {
 	v.batch.Reset()
 }
 
-// saveState saves the application state from the vCPU into ac, with PC pc
-// and PSTATE pstate.
-func (v *vcpu) saveState(ac *arch.Context64, pc, pstate uint64) {
-	v.addSave(ac)
-	v.doBatch()
+// saveState saves the application state from the vCPU registers into ac.
+// The vCPU must be at EL0.
+func (v *vcpu) saveState(ac *arch.Context64) {
+	b := v.batch
 	regs := &ac.StateData().Regs
-	regs.Pc = pc
-	regs.Pstate = pstate
+	for i := range regs.Regs {
+		b.Reg(hvf.RegX0+hvf.Reg(i), &regs.Regs[i])
+	}
+	b.Reg(hvf.RegPC, &regs.Pc)
+	b.Reg(hvf.RegCPSR, &regs.Pstate)
+	b.SysReg(hvf.SysRegSPEL0, &regs.Sp)
+	b.SysReg(hvf.SysRegTPIDREL0, &regs.TPIDR_EL0)
+	fpsr, fpcr, q := fpState(*ac.FloatingPointData())
+	b.Reg(hvf.RegFPSR, fpsr)
+	b.Reg(hvf.RegFPCR, fpcr)
+	for i := range q {
+		b.SIMDFPReg(i, &q[i])
+	}
+	v.doBatch()
 }
 
-// inVectors returns the vector of a PC in the vector table, or -1.
-func inVectors(pc uint64) int {
-	if pc >= stubVA && pc < stubVA+flushOffset {
-		return int(pc-stubVA) / vectorSize
+// appWhere tells where the application state is during a switchTo.
+type appWhere int
+
+const (
+	// appInPage: the application state is in the Context64 and in the
+	// state page. The vCPU is at the restore routine or in it.
+	appInPage appWhere = iota
+	// appInVCPU: the application state is in the vCPU registers. The vCPU
+	// is at EL0.
+	appInVCPU
+	// appSaving: the vCPU is in an EL0 vector or in the save routine. The
+	// application state is in part in the vCPU registers and in part in
+	// the state page.
+	appSaving
+)
+
+// where returns where the application state is after an exit that is not
+// the HVC of the save routine.
+func (v *vcpu) where() appWhere {
+	pc, pstate := v.reg(hvf.RegPC), v.reg(hvf.RegCPSR)
+	if pstate&pstateModeMask == 0 {
+		return appInVCPU
 	}
-	return -1
+	off := pc - stubVA
+	switch {
+	case off >= uint64(restoreOffset) && off < uint64(stubEndOffset):
+		// The restore routine only reads the state page. Start it again.
+		v.enterAtRestore()
+		return appInPage
+	case off >= saveOffset && off < uint64(restoreOffset),
+		off >= vectorEL0Sync*vectorSize && off < (vectorEL0SError+1)*vectorSize:
+		return appSaving
+	}
+	panic(fmt.Sprintf("hvf: exit at EL1: PC %#x, PSTATE %#x, ESR %#x, ELR %#x, FAR %#x, SPSR %#x", pc, pstate, v.sysReg(hvf.SysRegESREL1), v.sysReg(hvf.SysRegELREL1), v.sysReg(hvf.SysRegFAREL1), v.sysReg(hvf.SysRegSPSREL1)))
 }
 
 // switchTo runs the application state ac in as until an exception that the
 // Sentry must handle.
 func (v *vcpu) switchTo(c *context, as *addressSpace, ac *arch.Context64) (hostarch.AccessType, error) {
-	// The application state goes into the vCPU with the first entry. Until
-	// then, the vCPU registers do not hold it.
-	v.addLoad(ac)
-	loaded := false
-	pc := ac.StateData().Regs.Pc
-	pstate := ac.StateData().Regs.Pstate &^ (pstateModeMask | pstateDAIF)
 	if ttbr0 := as.pt.TTBR0_EL1(false, 0); ttbr0 != v.ttbr0 {
 		v.batch.SetSysReg(hvf.SysRegTTBR0EL1, ttbr0)
 		v.ttbr0 = ttbr0
 	}
+	v.loadPage(ac)
+	where := appInPage
+	// flushing is true while the restore routine has a TLB flush to do
+	// for flushASID and flushGen.
+	flushing := false
+	var flushASID, flushGen uint64
+	// restored records that the vCPU left the restore routine.
+	restored := func() {
+		if flushing {
+			v.lastASID, v.lastGen = flushASID, flushGen
+			flushing = false
+		}
+	}
 	unknownExits := 0
 	for {
-		if c.kicked.Swap(false) {
-			if loaded {
-				v.saveState(ac, pc, pstate)
-			} else {
-				// ac is the application state; only TTBR0_EL1 must
-				// still go into the vCPU.
-				v.batch.Reset()
-				must(v.v.SetSysReg(hvf.SysRegTTBR0EL1, v.ttbr0))
+		if where != appSaving && c.kicked.Swap(false) {
+			v.doBatch()
+			if where == appInVCPU {
+				v.saveState(ac)
 			}
 			return hostarch.NoAccess, platform.ErrContextInterrupt
 		}
 		v.inGuest.Store(true)
-		gen := as.gen.Load()
-		flush := v.lastASID != as.id || v.lastGen != gen
-		if flush {
-			v.batch.SetSysReg(hvf.SysRegELREL1, pc)
-			v.batch.SetSysReg(hvf.SysRegSPSREL1, pstate)
-			v.batch.SetReg(hvf.RegPC, stubVA+flushOffset)
-			v.batch.SetReg(hvf.RegCPSR, pstateEL1h)
-		} else {
-			v.batch.SetReg(hvf.RegPC, pc)
-			v.batch.SetReg(hvf.RegCPSR, pstate)
+		if gen := as.gen.Load(); where != appSaving && (v.lastASID != as.id || v.lastGen != gen) {
+			if where == appInVCPU {
+				// The restore routine makes the TLB flush.
+				v.saveState(ac)
+				v.loadPage(ac)
+				where = appInPage
+			}
+			v.state.flush = 1
+			flushing, flushASID, flushGen = true, as.id, gen
 		}
 		if o := v.p.vtimerOffset.Load(); o != v.vtimerOffset {
 			must(v.v.SetVTimerOffset(o))
 			v.vtimerOffset = o
 		}
 		v.doBatch()
-		loaded = true
 		err := v.v.Run()
 		v.inGuest.Store(false)
 		v.runs.Add(1)
 		if err != nil {
 			return hostarch.NoAccess, fmt.Errorf("hv_vcpu_run: %w", err)
-		}
-		if flush {
-			v.lastASID, v.lastGen = as.id, gen
 		}
 
 		e := v.v.Exit()
@@ -278,46 +299,43 @@ func (v *vcpu) switchTo(c *context, as *addressSpace, ac *arch.Context64) (hosta
 		}
 		switch e.Reason {
 		case hvf.ExitCanceled, hvf.ExitVTimerActivated, hvf.ExitUnknown:
-			pc, pstate = v.reg(hvf.RegPC), v.reg(hvf.RegCPSR)
 			if e.Reason == hvf.ExitUnknown {
 				// Hypervisor.framework does not document when it
 				// returns this reason. The vCPU state is not changed,
 				// so enter the guest again.
 				unknownExits++
-				log.Debugf("hvf: unknown exit %d at PC %#x, PSTATE %#x: syndrome %#x, VA %#x, IPA %#x", unknownExits, pc, pstate, e.Syndrome, e.VirtualAddress, e.PhysicalAddress)
+				log.Debugf("hvf: unknown exit %d: syndrome %#x, VA %#x, IPA %#x", unknownExits, e.Syndrome, e.VirtualAddress, e.PhysicalAddress)
 				if unknownExits > maxUnknownExits {
-					return hostarch.NoAccess, fmt.Errorf("hvf: %d unknown exits in a row at PC %#x", unknownExits, pc)
+					return hostarch.NoAccess, fmt.Errorf("hvf: %d unknown exits in a row", unknownExits)
 				}
 			}
-			if pstate&pstateModeMask == 0 {
-				// At EL0.
-				continue
+			if where = v.where(); where != appInPage {
+				restored()
 			}
-			// At EL1: in a vector before its HVC, or in the flush stub
-			// before its ERET.
-			if vec := inVectors(pc); vec >= 0 {
-				return v.vector(c, ac, vec)
-			}
-			pc, pstate = v.sysReg(hvf.SysRegELREL1), v.sysReg(hvf.SysRegSPSREL1)
-			v.lastASID = 0
 		case hvf.ExitException:
 			switch e.EC() {
 			case hvf.ECHVC64:
-				return v.vector(c, ac, int(e.ISS()&0xffff)-hvcVectorBase)
+				if imm := e.ISS() & 0xffff; imm != hvcSaved {
+					panic(fmt.Sprintf("hvf: guest exception at EL1: vector %d, ESR %#x, ELR %#x, FAR %#x, SPSR %#x", int(imm)-hvcVectorBase, v.sysReg(hvf.SysRegESREL1), v.sysReg(hvf.SysRegELREL1), v.sysReg(hvf.SysRegFAREL1), v.sysReg(hvf.SysRegSPSREL1)))
+				}
+				restored()
+				return v.vector(c, ac)
 			case hvf.ECDataAbortLower, hvf.ECInstAbortLower:
 				// A stage-2 fault.
 				ok, err := v.p.registry.Refault(e.PhysicalAddress)
 				if err != nil {
 					return hostarch.NoAccess, err
 				}
-				pc, pstate = v.reg(hvf.RegPC), v.reg(hvf.RegCPSR)
+				if where = v.where(); where != appInPage {
+					restored()
+				}
 				if !ok {
-					if pstate&pstateModeMask != 0 {
-						panic(fmt.Sprintf("hvf: stage-2 fault at EL1: PC %#x, IPA %#x, syndrome %#x", pc, e.PhysicalAddress, e.Syndrome))
+					if where != appInVCPU {
+						panic(fmt.Sprintf("hvf: stage-2 fault at EL1: IPA %#x, syndrome %#x", e.PhysicalAddress, e.Syndrome))
 					}
 					// The application touched memory whose host mapping
 					// is gone.
-					v.saveState(ac, pc, pstate)
+					v.saveState(ac)
 					c.info = signalInfo(linux.SIGBUS, busAdrErr, uint64(hostarch.UntaggedUserAddr(hostarch.Addr(e.VirtualAddress))))
 					return hostarch.NoAccess, platform.ErrContextSignal
 				}
@@ -364,29 +382,23 @@ const (
 	ecWatchpoint = 0x34
 )
 
-// vector handles an exception from EL0 that the stub took at vector vec. The
-// application state is in the vCPU, with PC and PSTATE in ELR_EL1 and
-// SPSR_EL1.
-func (v *vcpu) vector(c *context, ac *arch.Context64, vec int) (hostarch.AccessType, error) {
-	// Read the exception registers and save the application state in one
-	// batch. PC and PSTATE are in ELR_EL1 and SPSR_EL1.
+// vector handles an exception from EL0 that the save routine saved in the
+// state page.
+func (v *vcpu) vector(c *context, ac *arch.Context64) (hostarch.AccessType, error) {
+	st := v.state
 	regs := &ac.StateData().Regs
-	v.batch.SysReg(hvf.SysRegESREL1, &v.esr)
-	v.batch.SysReg(hvf.SysRegFAREL1, &v.far)
-	v.batch.SysReg(hvf.SysRegELREL1, &regs.Pc)
-	v.batch.SysReg(hvf.SysRegSPSREL1, &regs.Pstate)
-	v.addSave(ac)
-	v.doBatch()
-	esr, far, elr, spsr := v.esr, v.far, regs.Pc, regs.Pstate
-	switch vec {
+	regs.PtraceRegs = st.regs
+	regs.TPIDR_EL0 = st.tpidr
+	copy(*ac.FloatingPointData(), st.fp[:])
+	esr, far, elr := st.esr, st.far, regs.Pc
+	switch st.vec {
 	case vectorEL0Sync:
 	case vectorEL0IRQ, vectorEL0FIQ:
 		return hostarch.NoAccess, platform.ErrContextInterrupt
-	case vectorEL0SError:
+	default:
+		// vectorEL0SError.
 		c.info = signalInfo(linux.SIGBUS, busObjErr, 0)
 		return hostarch.NoAccess, platform.ErrContextSignal
-	default:
-		panic(fmt.Sprintf("hvf: guest exception at EL1: vector %d, ESR %#x, ELR %#x, FAR %#x, SPSR %#x", vec, esr, elr, far, spsr))
 	}
 	addr := uint64(hostarch.UntaggedUserAddr(hostarch.Addr(far)))
 	switch ec := (esr >> esrECShift) & esrECMask; ec {

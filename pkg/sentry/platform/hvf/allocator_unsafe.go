@@ -220,19 +220,38 @@ func (a *allocator) drain() {
 	a.mem.put(pages)
 }
 
+// newGuestPage allocates a page, maps it into the IPA space with flags, and
+// returns it with its IPA.
+func newGuestPage(registry *ipa.Registry, flags ipa.Flags) ([]byte, uint64, error) {
+	mem, err := unix.Mmap(-1, 0, hostarch.PageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	if err != nil {
+		return nil, 0, err
+	}
+	var pageIPA uint64
+	err = registry.Translate(uintptr(unsafe.Pointer(&mem[0])), hostarch.PageSize, flags, func(_ uintptr, ipa uint64, _ uintptr) {
+		pageIPA = ipa
+	})
+	return mem, pageIPA, err
+}
+
 // newStubPage maps the guest EL1 code into the IPA space and returns its IPA.
 func newStubPage(registry *ipa.Registry) (uint64, error) {
-	mem, err := unix.Mmap(-1, 0, hostarch.PageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	mem, stubIPA, err := newGuestPage(registry, ipa.Read|ipa.Exec)
 	if err != nil {
 		return 0, err
 	}
-	code := stubCode()
-	copy(unsafe.Slice((*uint32)(unsafe.Pointer(&mem[0])), len(mem)/4), code)
-	var stubIPA uint64
-	err = registry.Translate(uintptr(unsafe.Pointer(&mem[0])), hostarch.PageSize, ipa.Read|ipa.Exec, func(_ uintptr, ipa uint64, _ uintptr) {
-		stubIPA = ipa
-	})
-	return stubIPA, err
+	copy(unsafe.Slice((*uint32)(unsafe.Pointer(&mem[0])), len(mem)/4), stubInsns)
+	return stubIPA, nil
+}
+
+// newStatePage maps a state page into the IPA space and returns it with its
+// IPA.
+func newStatePage(registry *ipa.Registry) (*guestState, uint64, error) {
+	mem, stateIPA, err := newGuestPage(registry, ipa.Read|ipa.Write)
+	if err != nil {
+		return nil, 0, err
+	}
+	return (*guestState)(unsafe.Pointer(&mem[0])), stateIPA, nil
 }
 
 // fpState returns the floating point state of the application: FPSR at 0,
