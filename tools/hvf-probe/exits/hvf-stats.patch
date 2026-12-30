@@ -1,0 +1,229 @@
+diff --git a/pkg/sentry/platform/hvf/BUILD b/pkg/sentry/platform/hvf/BUILD
+index acf263b9c..59613a775 100644
+--- a/pkg/sentry/platform/hvf/BUILD
++++ b/pkg/sentry/platform/hvf/BUILD
+@@ -15,6 +15,7 @@ go_library(
+         "hvf_darwin_arm64.go",
+         "osync_darwin_arm64.s",
+         "osync_unsafe.go",
++        "stats_darwin_arm64.go",
+         "stub_darwin_arm64.go",
+         "vcpu_darwin_arm64.go",
+         "vtimer_darwin_arm64.go",
+diff --git a/pkg/sentry/platform/hvf/address_space_darwin_arm64.go b/pkg/sentry/platform/hvf/address_space_darwin_arm64.go
+index 77025e902..706c4f50f 100644
+--- a/pkg/sentry/platform/hvf/address_space_darwin_arm64.go
++++ b/pkg/sentry/platform/hvf/address_space_darwin_arm64.go
+@@ -143,6 +143,7 @@ func (as *addressSpace) changed() {
+ 			continue
+ 		}
+ 		runs := v.runs.Load()
++		stats.kicks.Add(1)
+ 		if err := hvf.ExitVCPUs(v.id); err != nil {
+ 			panic(fmt.Sprintf("hvf: stopping vCPU %d: %v", v.id, err))
+ 		}
+diff --git a/pkg/sentry/platform/hvf/context_darwin_arm64.go b/pkg/sentry/platform/hvf/context_darwin_arm64.go
+index 59c519ca9..5444f2c91 100644
+--- a/pkg/sentry/platform/hvf/context_darwin_arm64.go
++++ b/pkg/sentry/platform/hvf/context_darwin_arm64.go
+@@ -44,6 +44,9 @@ type switchRequest struct {
+ 
+ // context is a platform.Context.
+ type context struct {
++	statRet int64
++	statSVC bool
++
+ 	platform.NoCPUNumbers
+ 
+ 	p *HVF
+@@ -70,8 +73,14 @@ type context struct {
+ // Switch implements platform.Context.Switch.
+ func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+ 	as := mm.AddressSpace().(*addressSpace)
++	t0 := statsNow()
++	if c.statSVC {
++		statsSentry(t0 - c.statRet)
++		c.statSVC = false
++	}
+ 	c.kicked.Store(false)
+ 	if !c.interrupt.Enable() {
++		stats.intr.Add(1)
+ 		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+ 	}
+ 	c.req.c, c.req.as, c.req.ac = c, as, ac
+@@ -82,6 +91,19 @@ func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *
+ 	c.req.wait()
+ 	c.interrupt.Disable()
+ 	c.req.as, c.req.ac = nil, nil
++	switch c.req.err {
++	case nil:
++		stats.svc.Add(1)
++		c.statSVC = true
++	case platform.ErrContextSignal:
++		stats.sig.Add(1)
++	case platform.ErrContextInterrupt:
++		stats.intr.Add(1)
++	default:
++		stats.other.Add(1)
++	}
++	c.statRet = statsNow()
++	stats.switchNS.Add(c.statRet - t0)
+ 	return &c.info, c.req.at, c.req.err
+ }
+ 
+@@ -89,6 +111,7 @@ func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *
+ func (c *context) NotifyInterrupt() {
+ 	c.kicked.Store(true)
+ 	if v := c.running.Load(); v != nil {
++		stats.kicks.Add(1)
+ 		hvf.ExitVCPUs(v.id)
+ 	}
+ }
+diff --git a/pkg/sentry/platform/hvf/hvf_darwin_arm64.go b/pkg/sentry/platform/hvf/hvf_darwin_arm64.go
+index 8cbacbf18..1f21c34a7 100644
+--- a/pkg/sentry/platform/hvf/hvf_darwin_arm64.go
++++ b/pkg/sentry/platform/hvf/hvf_darwin_arm64.go
+@@ -82,6 +82,7 @@ var (
+ func New() (*HVF, error) {
+ 	createOnce.Do(func() {
+ 		created, createErr = newHVF()
++		go statsLoop()
+ 	})
+ 	return created, createErr
+ }
+@@ -131,14 +132,17 @@ func newHVF() (*HVF, error) {
+ type mapper struct{}
+ 
+ func (mapper) Map(host uintptr, ipa uint64, size uint64, flags ipa.Flags) error {
++	stats.maps.Add(1)
+ 	return hvf.Map(host, ipa, size, hvf.MemoryFlags(flags))
+ }
+ 
+ func (mapper) Unmap(ipa, size uint64) error {
++	stats.unmaps.Add(1)
+ 	return hvf.Unmap(ipa, size)
+ }
+ 
+ func (mapper) Protect(ipa, size uint64, flags ipa.Flags) error {
++	stats.protects.Add(1)
+ 	return hvf.Protect(ipa, size, hvf.MemoryFlags(flags))
+ }
+ 
+diff --git a/pkg/sentry/platform/hvf/osync_unsafe.go b/pkg/sentry/platform/hvf/osync_unsafe.go
+index 6dee86149..f99d7c9c4 100644
+--- a/pkg/sentry/platform/hvf/osync_unsafe.go
++++ b/pkg/sentry/platform/hvf/osync_unsafe.go
+@@ -45,10 +45,12 @@ var libc_os_sync_wake_by_address_any_trampoline_addr uintptr
+ // early. It releases the P of the goroutine while it blocks: a vCPU thread
+ // that kept its P would keep other goroutines from running.
+ func waitOn(addr *uint32, val uint32) {
++	stats.waits.Add(1)
+ 	syscall_syscall6(libc_os_sync_wait_on_address_trampoline_addr, uintptr(unsafe.Pointer(addr)), uintptr(val), 4, 0, 0, 0)
+ }
+ 
+ // wake wakes one thread that waits on addr.
+ func wake(addr *uint32) {
++	stats.wakes.Add(1)
+ 	syscall_rawSyscall(libc_os_sync_wake_by_address_any_trampoline_addr, uintptr(unsafe.Pointer(addr)), 4, 0)
+ }
+diff --git a/pkg/sentry/platform/hvf/stats_darwin_arm64.go b/pkg/sentry/platform/hvf/stats_darwin_arm64.go
+new file mode 100644
+index 000000000..d93a33742
+--- /dev/null
++++ b/pkg/sentry/platform/hvf/stats_darwin_arm64.go
+@@ -0,0 +1,80 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build darwin && arm64
++
++package hvf
++
++import (
++	"fmt"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/log"
++)
++
++// Measurement build only: counters for the exit analysis.
++
++// sentryBuckets are the upper limits, in nanoseconds, of the buckets for the
++// time between the return of a Switch with a system call and the next Switch
++// of the same context.
++var sentryBuckets = [...]int64{500, 1000, 2000, 5000, 20000, 100000, 1000000}
++
++var stats struct {
++	svc, sig, intr, other         atomic.Uint64
++	runs, waits, wakes, kicks     atomic.Uint64
++	maps, unmaps, protects, dumps atomic.Uint64
++	guestNS, switchNS             atomic.Int64
++	sentryN                       [len(sentryBuckets) + 1]atomic.Uint64
++	sentryNS                      [len(sentryBuckets) + 1]atomic.Int64
++}
++
++var statsBase = time.Now()
++
++func statsNow() int64 { return int64(time.Since(statsBase)) }
++
++func statsSentry(d int64) {
++	i := 0
++	for i < len(sentryBuckets) && d >= sentryBuckets[i] {
++		i++
++	}
++	stats.sentryN[i].Add(1)
++	stats.sentryNS[i].Add(d)
++}
++
++func statsLine() string {
++	var b strings.Builder
++	fmt.Fprintf(&b, "HVFSTATS t=%d svc=%d sig=%d intr=%d other=%d runs=%d waits=%d wakes=%d kicks=%d maps=%d unmaps=%d protects=%d dumps=%d guest_ns=%d switch_ns=%d",
++		statsNow(), stats.svc.Load(), stats.sig.Load(), stats.intr.Load(), stats.other.Load(), stats.runs.Load(), stats.waits.Load(), stats.wakes.Load(), stats.kicks.Load(),
++		stats.maps.Load(), stats.unmaps.Load(), stats.protects.Load(), stats.dumps.Load(), stats.guestNS.Load(), stats.switchNS.Load())
++	for i := range stats.sentryN {
++		fmt.Fprintf(&b, " sn%d=%d st%d=%d", i, stats.sentryN[i].Load(), i, stats.sentryNS[i].Load())
++	}
++	return b.String()
++}
++
++func statsLoop() {
++	var last uint64
++	for {
++		time.Sleep(50 * time.Millisecond)
++		n := stats.runs.Load() + stats.waits.Load() + stats.wakes.Load()
++		if n == last {
++			continue
++		}
++		last = n
++		stats.dumps.Add(1)
++		log.Warningf("%s", statsLine())
++	}
++}
+diff --git a/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go b/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go
+index 95d99e476..d75531ed8 100644
+--- a/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go
++++ b/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go
+@@ -262,7 +262,10 @@ func (v *vcpu) switchTo(c *context, as *addressSpace, ac *arch.Context64) (hosta
+ 		}
+ 		v.doBatch()
+ 		loaded = true
++		g0 := statsNow()
+ 		err := v.v.Run()
++		stats.guestNS.Add(statsNow() - g0)
++		stats.runs.Add(1)
+ 		v.inGuest.Store(false)
+ 		v.runs.Add(1)
+ 		if err != nil {
