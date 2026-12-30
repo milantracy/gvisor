@@ -98,8 +98,11 @@ Short-term goal (2026-11-07): run a Python program. Reached the same day:
 (threads, subprocess, asyncio, sqlite3, multiprocessing; see
 `darwin-build.md`). With `hvfboot` signed at build time, `python3 -c pass`
 starts in 22 ms (`docker run`: 193 ms). Page tables are released and
-recycled safely. A system call through `Switch` costs 1.4 µs since the state page
-(`d56c749ac`, 2026-12-30; see "State page" in `darwin-build.md`), down from
+recycled safely. A system call through `Switch` costs 0.95 µs since the state page
+(`d56c749ac`) and a vCPU for each thread (`bac2c8dcd`, with ASIDs in
+`f33e11597`), all of 2026-12-30; see `darwin-build.md`. Two workloads
+(`redis-1c`, `node-http`) became 13% to 16% slower with the vCPU for each
+thread, and the cause is not found. The cost was
 2.39 µs (13.6 µs
 before the spin-then-wait hand-off and batched register calls; see
 `darwin-build.md`).

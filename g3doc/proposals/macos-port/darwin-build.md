@@ -408,6 +408,7 @@ the state save, and a hand-off back. Apple M2 Max, 2026-11-07:
 | Idle vCPU threads block correctly, with the P released | 3.24 µs |
 | Register state in two `hvf.Batch` calls instead of about 140 calls | 2.39 µs |
 | The EL1 stub saves and restores the state in a state page (2026-12-30) | 1.4 µs |
+| Each thread that calls `Switch` has its own vCPU: no hand-off (2026-12-30) | 0.95 µs |
 
 Of the 2.39 µs, `hv_vcpu_run` is about 0.8 µs and the two hand-offs are
 about 0.45 µs. Each call from Go into libSystem costs 13-18 ns of runtime
@@ -462,6 +463,64 @@ builds run in turn:
 
 For 9 of the 11 workloads the ranges of the two builds do not overlap. For
 `py-readtree` and `go-build` they overlap, so the change is not shown.
+
+### A vCPU for each thread, and ASIDs
+
+Commits `bac2c8dcd` and `f33e11597`. Hypervisor.framework lets only the
+thread that created a vCPU use it. Before, `Switch` gave the work to a pool
+thread and waited (spin, then sleep). Now a thread that calls `Switch`
+creates a vCPU for itself the first time (about 10 µs) and runs the
+application on it. The goroutine is locked to the thread only for the time
+of the `Switch`. The VM has at most 64 vCPUs: the pool keeps one for each
+CPU, and threads take the others. A thread that gets none uses the pool as
+before (`TestProgramPool`, `BenchmarkSyscallPool`: 1.2 µs). A vCPU that a
+thread owns is not released when the thread exits.
+
+A vCPU now runs the tasks that its thread runs, so it changes between
+address spaces more often. Each address space has an 8-bit ASID, and a vCPU
+flushes only the entries of that ASID, and only when the page tables changed
+since it last ran the address space. Generations are unique for the whole
+VM, so an address space that gets the ASID of a released one is not taken
+for it. Address spaces after the first 255 have no ASID and use the full
+flush. In `redis-1c` the flushes went from 16% of the entries to 0.04%.
+
+`BenchmarkSyscall`: 1.4 µs before, 0.93 to 0.95 µs after. System call
+tests: 2993 pass, 0 fail, 99 skip, as before. Wall time and Sentry CPU time,
+median of 4 runs for each build, the builds run in turn; "before" is the
+state page build (`d56c749ac`):
+
+| Workload | Before (s) | After (s) | Change | Sentry CPU before (s) | After (s) |
+|---|---|---|---|---|---|
+| `getpid` | 1.31 | 1.01 | -23% | 2.6 | 1.0 |
+| `py-start` | 0.80 | 0.75 | -6% | 1.1 | 0.8 |
+| `py-http` | 1.68 | 1.40 | -17% | 6.6 | 2.6 |
+| `py-files` | 1.49 | 1.42 | -5% | 3.1 | 1.7 |
+| `py-files-tmpfs` | 1.12 | 1.04 | -7% | 2.2 | 1.1 |
+| `py-readtree` | 0.21 | 0.21 | -2% | 0.3 | 0.1 |
+| `py-sqlite` | 1.90 | 1.67 | -12% | 4.6 | 2.4 |
+| `redis` (50 clients) | 4.74 | 3.40 | -28% | 23.6 | 10.4 |
+| `redis-1c` (1 client) | 3.96 | 4.59 | +16% | 12.7 | 5.8 |
+| `node-http` | 2.65 | 3.00 | +13% | 7.4 | 5.2 |
+| `go-build` | 4.24 | 3.85 | -9% | 23.0 | 17.5 |
+| `load32b` (threaded HTTP, 32 clients) | 4.58 | 3.57 | -22% | 22.3 | 7.2 |
+
+`redis-1c` and `node-http` are slower. In both, one request at a time goes
+between tasks or between the application and the network stack. The cause
+is not found. It is not the TLB flush (the ASIDs removed the flushes, with
+no change of the time), and it is not the release of the P of the goroutine
+for the time in the guest (a build that keeps the P gave 4.90 s against
+4.98 s). The build before used 2 to 3 CPUs more in these workloads, because
+its threads waited in spin loops.
+
+`load32b` is the threaded HTTP test of `COMPATIBILITY-MACOS.md` with a
+listen backlog of 128: 3239 requests/s (2385 before), and about 2640 in
+Docker Desktop. With the default backlog of 5 the test is not stable: the
+time changes by whole seconds, in `runsc` and in Docker Desktop, because
+connection attempts are dropped and sent again after 1 s or more. The
+result "2.3 times slower than Docker Desktop" of November had this problem.
+
+`runsc --profile --profile-cpu` makes the application stop to respond on
+macOS. This is not examined.
 
 The Go CPU profiler (`-test.cpuprofile`) stops the guest: the vCPU stays in
 `hv_trap` at the first instruction of the flush stub. Without the profiler
