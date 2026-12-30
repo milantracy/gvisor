@@ -65,8 +65,11 @@ type vcpu struct {
 	// address.
 	state   *guestState
 	stateVA uint64
-	// lastASID and lastGen are the address space and generation that the
-	// TLB of the vCPU is valid for.
+	// seen has, for each ASID, the generation of the address space with
+	// that ASID for which the TLB of the vCPU is valid, or 0.
+	seen [maxASID + 1]uint64
+	// lastASID and lastGen are the ID and generation of the address space
+	// without an ASID that the TLB of the vCPU is valid for.
 	lastASID, lastGen uint64
 	// vtimerOffset is the vtimer offset of the vCPU. See vtimer_darwin_arm64.go.
 	vtimerOffset uint64
@@ -287,10 +290,19 @@ func (v *vcpu) where() appWhere {
 	panic(fmt.Sprintf("hvf: exit at EL1: PC %#x, PSTATE %#x, ESR %#x, ELR %#x, FAR %#x, SPSR %#x", pc, pstate, v.sysReg(hvf.SysRegESREL1), v.sysReg(hvf.SysRegELREL1), v.sysReg(hvf.SysRegFAREL1), v.sysReg(hvf.SysRegSPSREL1)))
 }
 
+// stale returns true if the TLB of the vCPU can have entries that are not
+// valid for as at generation gen.
+func (v *vcpu) stale(as *addressSpace, gen uint64) bool {
+	if as.asid != 0 {
+		return v.seen[as.asid] != gen
+	}
+	return v.lastASID != as.id || v.lastGen != gen
+}
+
 // switchTo runs the application state ac in as until an exception that the
 // Sentry must handle.
 func (v *vcpu) switchTo(c *context, as *addressSpace, ac *arch.Context64) (hostarch.AccessType, error) {
-	if ttbr0 := as.pt.TTBR0_EL1(false, 0); ttbr0 != v.ttbr0 {
+	if ttbr0 := as.pt.TTBR0_EL1(false, as.asid); ttbr0 != v.ttbr0 {
 		v.batch.SetSysReg(hvf.SysRegTTBR0EL1, ttbr0)
 		v.ttbr0 = ttbr0
 	}
@@ -299,11 +311,15 @@ func (v *vcpu) switchTo(c *context, as *addressSpace, ac *arch.Context64) (hosta
 	// flushing is true while the restore routine has a TLB flush to do
 	// for flushASID and flushGen.
 	flushing := false
-	var flushASID, flushGen uint64
+	var flushGen uint64
 	// restored records that the vCPU left the restore routine.
 	restored := func() {
 		if flushing {
-			v.lastASID, v.lastGen = flushASID, flushGen
+			if as.asid != 0 {
+				v.seen[as.asid] = flushGen
+			} else {
+				v.lastASID, v.lastGen = as.id, flushGen
+			}
 			flushing = false
 		}
 	}
@@ -317,15 +333,18 @@ func (v *vcpu) switchTo(c *context, as *addressSpace, ac *arch.Context64) (hosta
 			return hostarch.NoAccess, platform.ErrContextInterrupt
 		}
 		v.inGuest.Store(true)
-		if gen := as.gen.Load(); where != appSaving && (v.lastASID != as.id || v.lastGen != gen) {
+		if gen := as.gen.Load(); where != appSaving && v.stale(as, gen) {
 			if where == appInVCPU {
 				// The restore routine makes the TLB flush.
 				v.saveState(ac)
 				v.loadPage(ac)
 				where = appInPage
 			}
-			v.state.flush = 1
-			flushing, flushASID, flushGen = true, as.id, gen
+			v.state.flush = flushAll
+			if as.asid != 0 {
+				v.state.flush = uint64(as.asid) << 48
+			}
+			flushing, flushGen = true, gen
 		}
 		if o := v.p.vtimerOffset.Load(); o != v.vtimerOffset {
 			must(v.v.SetVTimerOffset(o))

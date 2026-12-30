@@ -39,6 +39,10 @@ type addressSpace struct {
 
 	p  *HVF
 	id uint64
+	// asid is the ASID of the TLB entries of the address space. If it is
+	// 0, the address space has no ASID of its own: a vCPU flushes all of
+	// its TLB before it runs the address space after another one.
+	asid uint16
 
 	// mu serializes changes to pt.
 	mu sync.Mutex
@@ -47,19 +51,25 @@ type addressSpace struct {
 	// alloc is the allocator of pt.
 	alloc *allocator
 
-	// gen is incremented after each change to pt. A vCPU that last ran
-	// this address space at an older generation invalidates its TLB.
+	// gen changes after each change to pt. A vCPU that last ran this
+	// address space at another generation invalidates the TLB entries of
+	// the address space. No two address spaces have the same generation,
+	// so an address space that gets the ASID of a released one is not
+	// taken for it.
 	gen atomicbitops.Uint64
 }
 
 func newAddressSpace(p *HVF) *addressSpace {
 	alloc := newAllocator(p.ptMem)
-	return &addressSpace{
+	as := &addressSpace{
 		p:     p,
 		id:    nextAddressSpaceID.Add(1),
+		asid:  p.allocASID(),
 		pt:    pagetables.NewWithUpper(alloc, p.kernel, upperBottom),
 		alloc: alloc,
 	}
+	as.gen.Store(p.gens.Add(1))
+	return as
 }
 
 // MapFile implements platform.AddressSpace.MapFile.
@@ -135,7 +145,7 @@ func (as *addressSpace) Unmap(addr hostarch.Addr, length uint64) {
 // changed bumps the generation and waits until no vCPU runs the address
 // space with an older generation.
 func (as *addressSpace) changed() {
-	as.gen.Add(1)
+	as.gen.Store(as.p.gens.Add(1))
 	for _, v := range as.p.vcpus {
 		if v.curAS.Load() != as || !v.inGuest.Load() {
 			// v reads the generation after it sets inGuest, so it
@@ -162,6 +172,8 @@ func (as *addressSpace) Release() {
 	as.changed()
 	as.alloc.drain()
 	as.pt = nil
+	as.p.freeASID(as.asid)
+	as.asid = 0
 }
 
 // PreFork implements platform.AddressSpace.PreFork.

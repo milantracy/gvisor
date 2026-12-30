@@ -56,7 +56,9 @@ type guestState struct {
 	// esr, far and vec are ESR_EL1, FAR_EL1 and the vector of the
 	// exception. The save routine sets them.
 	esr, far, vec uint64
-	// flush is not zero if the restore routine must flush the TLB.
+	// flush tells the restore routine to flush the TLB: flushNone,
+	// flushAll, or an ASID in bits 48 and up, to flush the entries of that
+	// ASID.
 	flush uint64
 	_     uint64
 	// fp is FPSR, FPCR, and Q0 to Q31.
@@ -76,10 +78,17 @@ const (
 	fpSize     = 16 + 32*16
 )
 
+// Values of guestState.flush.
+const (
+	flushNone = 0
+	flushAll  = 1
+)
+
 // Instructions.
 const (
 	insnHVC           = 0xd4000002 // hvc #0; the immediate is bits [20:5].
 	insnTLBIVMALLE1IS = 0xd508831f
+	insnTLBIASIDE1IS  = 0xd5088340 // tlbi aside1is, x0
 	insnICIALLUIS     = 0xd508711f
 	insnDSBISH        = 0xd5033b9f
 	insnISB           = 0xd5033fdf
@@ -117,6 +126,11 @@ func insnB(from, to int) uint32 {
 // insnCBZ returns "cbz x<t>, to" at offset from.
 func insnCBZ(t uint32, from, to int) uint32 {
 	return 0xb4000000 | (uint32((to-from)/4)&0x7ffff)<<5 | t
+}
+
+// insnTBNZ returns "tbnz x<t>, #bit, to" at offset from, for bit < 32.
+func insnTBNZ(t, bit uint32, from, to int) uint32 {
+	return 0x37000000 | bit<<19 | (uint32((to-from)/4)&0x3fff)<<5 | t
 }
 
 // stubCode returns the instructions of the stub page, and the offsets of
@@ -163,7 +177,10 @@ func stubCode() (code []uint32, restoreOffset, endOffset int) {
 	// The restore routine.
 	restoreOffset = len(code) * 4
 	code = append(code, insnLDR(0, stateFlush))
-	code = append(code, insnCBZ(0, len(code)*4, len(code)*4+5*4))
+	code = append(code, insnCBZ(0, len(code)*4, len(code)*4+8*4))
+	code = append(code, insnTBNZ(0, 0, len(code)*4, len(code)*4+3*4))
+	code = append(code, insnTLBIASIDE1IS)
+	code = append(code, insnB(len(code)*4, len(code)*4+2*4))
 	code = append(code,
 		insnTLBIVMALLE1IS,
 		insnICIALLUIS,

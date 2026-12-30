@@ -76,6 +76,17 @@ type HVF struct {
 	freeSeq      uint32
 	claimWaiters int32
 
+	// gens gives the generations of the address spaces. Each value is
+	// used one time, for one address space.
+	gens atomicbitops.Uint64
+
+	// asidMu protects asidNext and asidFree. asidNext is the next ASID
+	// that no address space had yet, and asidFree has the ASIDs of
+	// released address spaces.
+	asidMu   sync.Mutex
+	asidNext uint16
+	asidFree []uint16
+
 	// vtimerOffset is the vtimer offset that makes the guest virtual
 	// counter equal to the host counter. See vtimer_darwin_arm64.go.
 	vtimerOffset atomicbitops.Uint64
@@ -194,6 +205,36 @@ func (p *HVF) NewContext(pkgcontext.Context) platform.Context {
 	c := &context{p: p}
 	c.interrupt.Dst = c
 	return c
+}
+
+// maxASID is the largest ASID. TCR_EL1 selects 8-bit ASIDs.
+const maxASID = 0xff
+
+// allocASID returns an ASID that no other address space has, or 0 if there
+// is none.
+func (p *HVF) allocASID() uint16 {
+	p.asidMu.Lock()
+	defer p.asidMu.Unlock()
+	if n := len(p.asidFree); n > 0 {
+		asid := p.asidFree[n-1]
+		p.asidFree = p.asidFree[:n-1]
+		return asid
+	}
+	if p.asidNext >= maxASID {
+		return 0
+	}
+	p.asidNext++
+	return p.asidNext
+}
+
+// freeASID makes asid available to allocASID.
+func (p *HVF) freeASID(asid uint16) {
+	if asid == 0 {
+		return
+	}
+	p.asidMu.Lock()
+	defer p.asidMu.Unlock()
+	p.asidFree = append(p.asidFree, asid)
 }
 
 // SeccompInfo implements platform.Platform.SeccompInfo. There is no seccomp
