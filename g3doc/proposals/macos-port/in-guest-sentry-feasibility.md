@@ -27,10 +27,12 @@ with measurements. The probe is `tools/hvf-probe/inguest.c` (probe 11) on the
     Sentry in the VM that never runs on the host. B depends on private
     details of macOS. C is more work but depends only on public interfaces.
     Neither is a small change.
--   **The gain for real programs is not measured.** A system call that
-    makes the Sentry do host work (file I/O through the gofer, network, a
-    thread that blocks) still needs an exit in both designs. Measure that
-    share before any design work.
+-   **The gain for real programs depends on the workload** (measured, see
+    "Measured gain"). The estimated saving is 8% to 15% of the run time for
+    Python start, a Python HTTP server and a Go build, 16% to 30% for Redis
+    and Node.js, and 38% to 63% for programs that make many file or database
+    system calls. An in-guest Sentry does not close the gap to Docker
+    Desktop for the Python HTTP test.
 
 ## What the KVM platform needs from the host
 
@@ -170,29 +172,113 @@ service layer, which is a smaller interface than all of XNU. That is a
 possible improvement on layer 3 of `SECURITY-MACOS.md`, and it is not
 analyzed here.
 
+## Measured gain
+
+Question: how many application system calls does the Sentry handle with no
+host work? Only those calls can become cheaper with an in-guest Sentry.
+
+Method: a measurement build of the `hvf` platform counts each entry to the
+application and its result, the time in `hv_vcpu_run`, the time in `Switch`,
+and the time that the Sentry uses between a system call and the next entry of
+the same task. A script reads the host system call counters of the Sentry
+process (`proc_pidinfo`) before and after each workload. Each workload runs
+with `runsc exec` in an idle sandbox, with `--network=sandbox` and the
+default root overlay. The harness, the counter patch and the raw results are
+in `tools/hvf-probe/exits/` on the probe branch (commit `9e1d8d686`). The
+prototype is at `e91e762d4`. The table shows the median of three runs; the
+shares differ by less than 6 points between runs.
+
+| Workload | Wall (s) | App syscalls | Host syscalls per app syscall | Sentry time < 1 µs | Overhead per entry (µs) | Overhead share | Estimated saving |
+|---|---|---|---|---|---|---|---|
+| `getpid` loop (calibration) | 2.8 | 1,000,413 | 0.01 | 100% | 2.4 | 88% | 88% |
+| `py-start`: `python3 -c pass`, 100 times | 0.8 | 31,203 | 0.49 | 62% | 3.1 | 14% | 8% to 9% |
+| `py-http`: Python HTTP server and client, 5000 connections, loopback | 1.9 | 245,037 | 1.24 | 46% | 3.8 | 26% | 12% to 15% |
+| `py-files`: create, read, remove 30,000 files in the root overlay | 2.3 | 511,076 | 0.07 | 67% | 2.5 | 57% | 38% to 44% |
+| `py-files-tmpfs`: the same in `/dev/shm` | 1.9 | 511,076 | 0.03 | 80% | 2.5 | 67% | 53% to 64% |
+| `py-readtree`: read each file of the Python library (gofer) | 0.2 | 15,481 | 0.81 | 58% | 2.7 | 24% | 14% to 15% |
+| `py-sqlite`: 20,000 SQLite transactions | 3.0 | 781,872 | 0.23 | 88% | 2.6 | 69% | 60% to 63% |
+| `py-ext-http`: download 4 MiB from the Internet, 10 times | 1.5 | 4,458 | 4.20 | 25% | 18.2 | 28% | 7% to 9% |
+| `redis`: `redis-benchmark`, 50 clients, loopback | 7.1 | 2,002,493 | 0.61 | 57% | 3.1 | 43% | 25% to 30% |
+| `redis-1c`: the same with 1 client | 6.1 | 1,200,376 | 0.65 | 61% | 2.7 | 27% | 16% to 18% |
+| `node-http`: Node.js HTTP server and client, 20,000 requests | 3.3 | 488,909 | 1.00 | 64% | 2.9 | 39% | 25% to 29% |
+| `go-build`: `go build -a` of a small program | 4.6 | 284,027 | 1.02 | 48% | 26.0 | 28% | 13% to 16% |
+
+Columns:
+
+-   **Host syscalls per app syscall**: host system calls of the Sentry
+    process, without the calls of the vCPU hand-off, divided by the
+    application system calls. `hv_vcpu_run` is not in the host counters.
+-   **Sentry time < 1 µs**: the share of application system calls for which
+    the Sentry needs less than 1 µs before it enters the application again.
+    This is the estimate of "no host work": a call that blocks or that makes
+    a host system call is not that fast.
+-   **Overhead per entry**: the exit (683 ns), the hand-off between the task
+    thread and the vCPU thread, and the transfer of registers. It includes
+    the time to wake a thread that waits, and the wait for a free vCPU
+    (`py-ext-http`, `go-build`).
+-   **Overhead share**: the overhead as a share of the busy time (the
+    application, the overhead, and Sentry time below 100 µs for each call).
+    This is the limit of the gain if no system call had an exit. For the
+    workloads with one thread, the busy time agrees with the wall time.
+-   **Estimated saving**: the overhead of the calls with a Sentry time below
+    1 µs (low value) or below 2 µs (high value), as a share of the busy
+    time. It assumes that such a call costs nothing in the guest.
+
+Findings:
+
+1.  **Host work is not rare.** The Sentry makes 0.5 to 1.2 host system calls
+    for each application system call in the network workloads, the Python
+    start and the Go build. Stack samples of the Sentry and the count of
+    context switches point to the sleep and wake of threads by the Go
+    scheduler when a task blocks or wakes another task. The counts for each
+    host system call are not measured (that needs `dtruss` and root). An
+    in-guest Sentry has the same sleep and wake operations, and each of them
+    is an exit.
+2.  **The gain depends on the workload.** Programs with one thread and many
+    small system calls (files in tmpfs, SQLite) can become 1.6 to 2.7 times
+    as fast. Network servers on loopback gain 12% to 30%. The Python start
+    and the Go build gain 8% to 16%.
+3.  **The Python HTTP test stays slow.** It is 2.3 times slower than Docker
+    Desktop. Its overhead share is 26%, so no change of the exit cost can
+    remove the difference. 40% of its application system calls are `futex`,
+    and it has 1.24 host system calls for each application system call. The
+    time is in the Sentry and in host thread wake-ups.
+4.  **The current design has room.** The overhead per entry is 2.4 µs or
+    more, and the exit is 0.68 µs of it. The rest is the hand-off and the
+    register transfer (`darwin-build.md`). Work on these parts helps each
+    system call, also those with host work, and needs no new design. The
+    possible gain of that work is not measured.
+
+Limits of this measurement: one machine, runs of 0.2 s to 7 s, and a simple
+model. The 1 µs limit is an estimate in both directions: a slow call with no
+host work is not counted, and a fast host call is counted. For workloads
+with more than one thread, the busy time is a sum over threads. The numbers
+come from the current design; an in-guest Sentry changes the scheduling.
+
 ## What is not tested
 
 -   Go code and the Go runtime at EL1. The probe ran C functions only.
 -   More than one thread, and the stop of a running vCPU in this model.
 -   The mode switch with all registers, and its cost.
 -   The tracking of address space changes (design B).
--   The share of application system calls that need host work.
+-   The count of each host system call of the Sentry, by name.
 
 ## Recommended next steps
 
-1.  **Measure the possible gain.** For the workloads of
-    `COMPATIBILITY-MACOS.md`, count the application system calls and the
-    host system calls of the Sentry. The share of system calls with no host
-    work is the share that can go from 2.39 µs to near 22 ns. If the share
-    is small for the workloads that matter, stop here.
-2.  **Make one spike for the design that step 1 supports.**
-    -   B: run a Go function with goroutines at EL1 in the probe process,
-        with the mode switch and the address space tracking.
-    -   C: start a static `linux/arm64` Go program at EL1 with a host
-        service loop, and count the system calls that it needs.
-3.  **Decide** with the numbers of steps 1 and 2.
+Step 1 (measure the possible gain) is done; see "Measured gain".
 
-Recommendation: do step 1 first. If the gain is there, spike design C before
-design B. Design B needs fewer new parts, but item 1 (address space
-tracking) has no complete solution, and item 3 makes each macOS update a
-risk.
+The short-term goal of the port is Python. For the Python workloads the
+estimated saving of an in-guest Sentry is 8% to 15%, for a design that
+replaces most of the platform. That does not justify the work now.
+
+1.  **Reduce the cost in the current design first.** Find where the time
+    goes for `py-http`: the host thread sleep and wake for each `futex`, and
+    the 3.8 µs per entry. Lazy FP state and a cheaper hand-off are the known
+    items. Measure again with the same harness.
+2.  **Start a spike for design C only if a workload with many small system
+    calls becomes a goal** (database, file-heavy build). There the gain is
+    1.6 to 2.7 times. The spike: start a static `linux/arm64` Go program at
+    EL1 with a host service loop, and count the system calls that it needs.
+3.  **Do not start design B.** The address space tracking (item 1) has no
+    complete solution, and the private macOS details (item 3) make each
+    macOS update a risk.

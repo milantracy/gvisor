@@ -169,8 +169,15 @@ guest EL1 and measured an in-guest system call at 22 ns (a VM exit is
 address space, `hv_vm_map` refuses memory that is not writable (text, the
 shared cache, the commpage), and a vCPU belongs to one thread. Two designs
 are possible (B: mirror the macOS Sentry; C: a Sentry that is always in the
-guest, with a host service layer). No decision yet; the first step is to
-measure the share of application system calls that need no host work.
+guest, with a host service layer). The gain is measured for 12 workloads
+(`tools/hvf-probe/exits/` on the probe branch, `9e1d8d686`): the estimated
+saving is 8% to 15% for the Python workloads and the Go build, 16% to 30%
+for Redis and Node.js, and 38% to 63% for file and SQLite workloads. The
+Sentry makes 0.5 to 1.2 host system calls for each application system call
+in the network workloads. Recommendation: reduce the cost in the current
+design first (`py-http`: thread sleep and wake for `futex`, 3.8 µs per
+entry); spike design C only if a workload with many small system calls
+becomes a goal. No decision yet.
 
 Next steps:
 
