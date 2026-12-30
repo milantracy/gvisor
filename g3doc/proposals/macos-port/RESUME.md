@@ -161,6 +161,17 @@ registers are now emulated as Linux does (`ed3b118b5`), and the default
 `--root` is `$TMPDIR/runsc` (`54ffc20cf`). `tty` printing "not a tty" is
 the same on Linux `runsc`, so it is not a darwin gap.
 
+In-guest Sentry (2026-12-30): `in-guest-sentry-feasibility.md` answers
+whether the port can run the Sentry in the VM as the KVM platform does.
+Probe 11 (`inguest`, probe branch `a19cb7e72`) ran host process code at
+guest EL1 and measured an in-guest system call at 22 ns (a VM exit is
+683 ns). The KVM design cannot be copied: stage 2 does not follow the host
+address space, `hv_vm_map` refuses memory that is not writable (text, the
+shared cache, the commpage), and a vCPU belongs to one thread. Two designs
+are possible (B: mirror the macOS Sentry; C: a Sentry that is always in the
+guest, with a host service layer). No decision yet; the first step is to
+measure the share of application system calls that need no host work.
+
 Next steps:
 
 -   Run more of the system call test binaries (254 in all), and the
