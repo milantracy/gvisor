@@ -44,6 +44,7 @@
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -310,6 +311,12 @@ static void window_release(uint64_t ipa, uint64_t span) {
 
 // Maps [off, off+len) of the host file. *delta is the offset of off in the
 // mapping. The caller has mm_mu.
+// hostfile_mu keeps the system calls that read, write or change the size of
+// a regular host file apart from the calls that map a host file into the
+// virtual machine or remove such a mapping. The first group takes the lock
+// for reading, and the second group for writing.
+static pthread_rwlock_t hostfile_mu = PTHREAD_RWLOCK_INITIALIZER;
+
 static struct hostmap* hostmap_new(int host, uint64_t off, uint64_t len, bool writable, uint64_t* delta, int* err) {
   uint64_t fo = off & ~(HOST_PAGE - 1);
   uint64_t span = (off - fo + len + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
@@ -322,12 +329,15 @@ static struct hostmap* hostmap_new(int host, uint64_t off, uint64_t len, bool wr
   // cannot write. A private mapping with no write access is equal to it:
   // no copy of a page is made.
   int kind = writable ? MAP_SHARED : MAP_PRIVATE;
+  pthread_rwlock_wrlock(&hostfile_mu);
   if (mmap(ram + ipa, span, PROT_READ | (writable ? PROT_WRITE : 0), kind | MAP_FIXED, host, (off_t)fo) == MAP_FAILED) {
     *err = errno;
+    pthread_rwlock_unlock(&hostfile_mu);
     window_release(ipa, span);
     return NULL;
   }
   CHECK(hv_vm_map(ram + ipa, ipa, span, HV_MEMORY_READ | HV_MEMORY_EXEC | (writable ? HV_MEMORY_WRITE : 0)));
+  pthread_rwlock_unlock(&hostfile_mu);
   struct hostmap* hm = calloc(1, sizeof(*hm));
   hm->ipa = ipa;
   hm->span = span;
@@ -344,11 +354,14 @@ static void hostmap_unref(struct hostmap* hm) {
 
 // Releases the mappings that no area uses. No TLB has their pages.
 static void hostmap_reap(void) {
+  if (hm_ndead == 0) return;
+  pthread_rwlock_wrlock(&hostfile_mu);
   for (int i = 0; i < hm_ndead; i++) {
     CHECK(hv_vm_unmap(hm_dead[i]->ipa, hm_dead[i]->span));
     window_release(hm_dead[i]->ipa, hm_dead[i]->span);
     free(hm_dead[i]);
   }
+  pthread_rwlock_unlock(&hostfile_mu);
   hm_ndead = 0;
 }
 
@@ -979,6 +992,7 @@ struct gfd {
   uint64_t pos;
   struct evobj* ev;
   bool nonblock;
+  int8_t regular;  // 0: not known. 1: a regular host file. -1: not one.
 };
 #define MAX_FDS 1024
 static pthread_mutex_t fd_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1878,6 +1892,76 @@ static void print_stats(void) {
 
 #define PATH_LEN 1024
 
+static bool host_regular(struct gfd* f) {
+  if (f->regular == 0) {
+    struct stat st;
+    f->regular = fstat(f->host, &st) == 0 && S_ISREG(st.st_mode) ? 1 : -1;
+  }
+  return f->regular > 0;
+}
+
+#define BOUNCE_SIZE (1 << 20)
+static _Thread_local uint8_t* bounce;
+
+// Reads or writes the n areas vec of the program, each an address and a
+// length, on a regular host file. off < 0: at the file position.
+//
+// The data goes through a buffer of this process. The memory of the
+// program is not the buffer of the system call of the host, because the
+// virtual machine can have a mapping of the same file, and the kernel of
+// the host must not get a page fault on memory of the virtual machine while
+// it has pages of that file.
+static int64_t regular_io(int host, uint64_t (*vec)[2], size_t n, int64_t off, bool wr) {
+  if (!bounce && !(bounce = malloc(BOUNCE_SIZE))) return -L_ENOMEM;
+  int64_t total = 0;
+  size_t i = 0;
+  uint64_t pos = 0;  // In vec[i].
+  for (;;) {
+    size_t fill = 0;
+    bool fault = false;
+    if (wr) {
+      while (fill < BOUNCE_SIZE && i < n) {
+        size_t take = vec[i][1] - pos < BOUNCE_SIZE - fill ? vec[i][1] - pos : BOUNCE_SIZE - fill;
+        if (take == 0) {
+          i++, pos = 0;
+          continue;
+        }
+        if (!copy_in(vec[i][0] + pos, bounce + fill, take)) {
+          fault = true;
+          break;
+        }
+        fill += take, pos += take;
+      }
+    } else {
+      for (size_t j = i; j < n && fill < BOUNCE_SIZE; j++) {
+        uint64_t left = vec[j][1] - (j == i ? pos : 0);
+        fill += left < BOUNCE_SIZE - fill ? left : BOUNCE_SIZE - fill;
+      }
+    }
+    if (fill == 0) return total > 0 ? total : fault ? -L_EFAULT : 0;
+    pthread_rwlock_rdlock(&hostfile_mu);
+    ssize_t r;
+    if (off < 0) r = wr ? write(host, bounce, fill) : read(host, bounce, fill);
+    else r = wr ? pwrite(host, bounce, fill, off + total) : pread(host, bounce, fill, off + total);
+    int e = errno;
+    pthread_rwlock_unlock(&hostfile_mu);
+    if (r < 0) return total > 0 ? total : lerr(e);
+    if (!wr) {
+      for (size_t left = (size_t)r, done = 0; left > 0;) {
+        size_t take = vec[i][1] - pos < left ? vec[i][1] - pos : left;
+        if (take == 0) {
+          i++, pos = 0;
+          continue;
+        }
+        if (!copy_out(vec[i][0] + pos, bounce + done, take)) return total > 0 ? total : -L_EFAULT;
+        pos += take, done += take, left -= take;
+      }
+    }
+    total += r;
+    if ((size_t)r < fill || fault) return total;
+  }
+}
+
 // Reads or writes [va, va+n) on a host file. off < 0: at the file position.
 static int64_t host_io(int host, uint64_t va, uint64_t n, int64_t off, bool write) {
   struct iovec iov[MAX_IOV];
@@ -1899,6 +1983,10 @@ static int64_t do_rw(uint64_t nr, uint64_t a[6]) {
   if (!f) return -L_EBADF;
   switch (f->kind) {
     case FD_HOST:
+      if (host_regular(f)) {
+        uint64_t vec[1][2] = {{a[1], a[2]}};
+        return regular_io(f->host, vec, 1, at ? (int64_t)a[3] : -1, write);
+      }
       return host_io(f->host, a[1], a[2], at ? (int64_t)a[3] : -1, write);
     case FD_EVENT:
       return event_io(f, a[1], write);
@@ -2172,6 +2260,81 @@ static int64_t do_ioctl(int fd, uint64_t req, uint64_t arg) {
   }
 }
 
+// ---- Confinement.
+
+// Not in a public header that has no deprecation mark.
+extern int sandbox_init(const char* profile, uint64_t flags, char** errorbuf);
+
+// Adds an SBPL rule that allows the metadata of path to be read. kind is
+// "literal" or "subpath".
+static void profile_allow(char** buf, size_t* len, size_t* cap, const char* kind, const char* path) {
+  size_t need = *len + 2 * strlen(path) + 64;
+  if (need > *cap) {
+    *cap = 2 * need;
+    *buf = realloc(*buf, *cap);
+    if (!*buf) die("out of memory");
+  }
+  char* p = *buf + *len;
+  p += sprintf(p, "(allow file-read-metadata (%s \"", kind);
+  for (const char* c = path; *c; c++) {
+    if (*c == '"' || *c == '\\') *p++ = '\\';
+    *p++ = *c;
+  }
+  p += sprintf(p, "\"))\n");
+  *len = (size_t)(p - *buf);
+}
+
+// Applies a Seatbelt profile to this process, at the time when the Sentry
+// installs its seccomp filter on Linux. The profile denies all access to
+// files by path, the start of programs, the network and IPC. Open file
+// descriptors continue to work, and the Sentry gets more from the gofer.
+//
+// Seatbelt checks fstat of a file descriptor that is not open for reading
+// as file-read-metadata of its path. Thus the profile allows that
+// operation, and no other, for the files that are open now and for the
+// directories in EL1_GOFER_DIRS (one real path on each line), which the
+// gofer serves.
+static int64_t confine(void) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static bool done;
+  int64_t ret = 0;
+  pthread_mutex_lock(&mu);
+  if (!done) {
+    size_t len = 0, cap = 4096;
+    char* profile = malloc(cap);
+    char path[MAXPATHLEN];
+    char* err = NULL;
+    if (!profile) die("out of memory");
+    len = (size_t)sprintf(profile, "(version 1)\n(deny default)\n");
+    for (int fd = 0; fd < 4096; fd++) {
+      if (fcntl(fd, F_GETPATH, path) == 0 && path[0] == '/') profile_allow(&profile, &len, &cap, "literal", path);
+    }
+    const char* dirs = getenv("EL1_GOFER_DIRS");
+    while (dirs && *dirs) {
+      size_t n = strcspn(dirs, "\n");
+      if (n > 0 && n < sizeof(path) && dirs[0] == '/') {
+        memcpy(path, dirs, n);
+        path[n] = 0;
+        profile_allow(&profile, &len, &cap, "subpath", path);
+      }
+      dirs += n + (dirs[n] != 0);
+    }
+    profile[len] = 0;
+    if (sandbox_init(profile, 0, &err) != 0) {
+      fprintf(stderr, "el1linux: cannot apply the Seatbelt profile: %s\n", err ? err : "?");
+      ret = -L_EPERM;
+    } else {
+      // A check that the profile has effect.
+      int fd = open("/etc/hosts", O_RDONLY);
+      if (fd >= 0 || errno != EPERM) die("the Seatbelt profile does not deny the open of a file");
+      done = true;
+    }
+    free(profile);
+  }
+  pthread_mutex_unlock(&mu);
+  return ret;
+}
+
 static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
   hv_vcpu_t vcpu = t->vcpu;
   switch (nr) {
@@ -2191,6 +2354,12 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       // An offset of -1 in preadv2 and pwritev2: the file position.
       bool at = nr != L_writev && nr != L_readv && (int64_t)a[3] != -1;
       struct gfd* vf = fd_get((int)a[0]);
+      if (vf && vf->kind == FD_HOST && host_regular(vf)) {
+        uint64_t vec[MAX_IOV][2];
+        size_t n = a[2] < MAX_IOV ? a[2] : MAX_IOV;
+        if (n > 0 && !copy_in(a[1], vec, n * 16)) return -L_EFAULT;
+        return regular_io(vf->host, vec, n, at ? (int64_t)a[3] : -1, wr);
+      }
       if (vf && vf->kind == FD_HOST) {
         // One call of the host: a socket gives one message for all vectors.
         struct iovec iov[MAX_IOV];
@@ -2348,9 +2517,9 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
     case L_recvmmsg: case L_sendmmsg:
       return do_socket_call(nr, a);
     case L_seccomp:
-      // The filter of the program has no function here: this layer is the
-      // limit of what the program can do.
-      return 0;
+      // A filter of Linux system calls has no function on this host. This
+      // process confines itself in its place.
+      return confine();
     case L_memfd_create: {
       struct memfile* f = calloc(1, sizeof(*f));
       return fd_new(FD_MEMFD, -1, f, 0);
@@ -2360,7 +2529,10 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       if (!f) {
         int host = fd_host((int)a[0]);
         if (host < 0) return -L_EBADF;
-        return ftruncate(host, (off_t)a[1]) ? lerr(errno) : 0;
+        pthread_rwlock_rdlock(&hostfile_mu);
+        int64_t r = ftruncate(host, (off_t)a[1]) ? lerr(errno) : 0;
+        pthread_rwlock_unlock(&hostfile_mu);
+        return r;
       }
       f->size = a[1];
       return 0;
@@ -2375,7 +2547,10 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
         if (a[1] & punch_hole) {
           // The range has full blocks of the file system (4 KiB on APFS).
           fpunchhole_t hole = {.fp_offset = (off_t)a[2], .fp_length = (off_t)a[3]};
-          return fcntl(host, F_PUNCHHOLE, &hole) != 0 ? lerr(errno) : 0;
+          pthread_rwlock_rdlock(&hostfile_mu);
+          int64_t r = fcntl(host, F_PUNCHHOLE, &hole) != 0 ? lerr(errno) : 0;
+          pthread_rwlock_unlock(&hostfile_mu);
+          return r;
         }
         if (a[1] != 0) return -95;  // EOPNOTSUPP
         // Mode 0: the file has the range. The file is sparse on the host.
