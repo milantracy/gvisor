@@ -193,7 +193,7 @@ the application cannot read the memory of the Go program. Part 3
 (`make run-el1go-signals`): Linux signals, faults and memory protection
 for the program at EL1; Go preemption and `recover` from faults work.
 Probe 13 (`el1linux.c`, `make run-el1linux`, `make run-el1linux-sentry`,
-probe branch `aa8f67525d`): a Linux process layer with a 48-bit address
+probe branch `macos-port/probe`): a Linux process layer with a 48-bit address
 space and 4 KiB pages. The upstream linux/arm64 Sentry (`go` branch at
 `b7ef2534a0ae`, checkout in `/Users/jing/workspace/gvisor-gobranch`, with
 the skeleton platform of `el1linux/sentry-el1.patch`) starts on it, makes
