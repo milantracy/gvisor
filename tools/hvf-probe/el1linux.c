@@ -1721,6 +1721,13 @@ static uint64_t load_elf(const char* path) {
 
 static void nop_handler(int sig) { (void)sig; }
 
+// SIGTERM: print the counts and stop.
+static void term_handler(int sig) {
+  (void)sig;
+  print_stats();
+  _exit(143);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc < 2) {
@@ -1738,6 +1745,7 @@ int main(int argc, char** argv) {
   }
   signal(SIGUSR1, nop_handler);
   signal(SIGPIPE, SIG_IGN);
+  signal(SIGTERM, term_handler);
   CHECK(hv_vm_create(NULL));
 
   ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
