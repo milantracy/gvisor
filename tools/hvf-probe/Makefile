@@ -54,3 +54,10 @@ $(OUT)/el1go-guest: el1go/guest/main.go | $(OUT)
 
 run-el1go: $(OUT)/el1go $(OUT)/el1go-guest
 	./$(OUT)/el1go $(OUT)/el1go-guest
+
+# A Go program at EL1 that runs an application at EL0.
+$(OUT)/el1go-kernel: el1go/kernel/main.go el1go/kernel/el1_arm64.s | $(OUT)
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o $@ ./el1go/kernel
+
+run-el1go-kernel: $(OUT)/el1go $(OUT)/el1go-kernel
+	./$(OUT)/el1go $(OUT)/el1go-kernel
