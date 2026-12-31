@@ -22,7 +22,6 @@ const SelfFilestorePrefix = ".gvisor.filestore."
 // DirentHandler is a function that handles a dirent.
 type DirentHandler func(ino uint64, off int64, ftype uint8, name string, reclen uint16)
 
-
 // DirentNames retrieves all dirents from dirfd with ForEachDirent and returns
 // all the recorded dirent names.
 func DirentNames(dirfd int) ([]string, error) {

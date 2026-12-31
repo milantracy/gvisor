@@ -1651,8 +1651,16 @@ static int64_t do_socket_call(uint64_t nr, uint64_t a[6]) {
     }
     case L_listen:
       return listen(host, (int)a[1]) ? lerr(errno) : 0;
-    case L_shutdown:
-      return shutdown(host, (int)a[1]) ? lerr(errno) : 0;
+    case L_shutdown: {
+      if (shutdown(host, (int)a[1]) == 0) return 0;
+      int e = errno;
+      // On Linux, the shutdown of a connected Unix socket does not fail
+      // after the peer closed its end. On macOS it fails with ENOTCONN.
+      struct sockaddr_storage ss;
+      socklen_t sl = sizeof(ss);
+      if (e == ENOTCONN && getsockname(host, (struct sockaddr*)&ss, &sl) == 0 && ss.ss_family == AF_UNIX) return 0;
+      return lerr(e);
+    }
     case L_accept:
     case L_accept4: {
       int s = accept(host, NULL, NULL);
