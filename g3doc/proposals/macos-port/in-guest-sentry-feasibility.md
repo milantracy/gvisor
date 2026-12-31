@@ -257,30 +257,87 @@ host work is not counted, and a fast host call is counted. For workloads
 with more than one thread, the busy time is a sum over threads. The numbers
 come from the current design; an in-guest Sentry changes the scheduling.
 
+## Probe 12: a Linux Go program at guest EL1
+
+Decision of 2026-12-30: the goal is a Sentry inside the VM, as on the KVM
+platform. Design C is the way to it. Probe 12 (`tools/hvf-probe/el1go.c`,
+probe branch `e5adc6939`) tests the base of design C: does the Go runtime
+work at guest EL1 with only guest memory, if the host does its Linux system
+calls?
+
+Setup: 16 GiB of guest RAM at IPA 0 (one `hv_vm_map`, 152 µs, memory is
+committed on use), an identity stage-1 map, and an EL1 vector that is
+"HVC, ERET". The probe loads a static `linux/arm64` Go program (not
+changed, built with `GOOS=linux`) and starts it at EL1. An `SVC` of the
+program exits to the host, the host does the Linux system call and sets X0,
+and the vector returns. Each thread of the program (`clone`) is a host
+thread with its own vCPU.
+
+Result: the program runs to the end with correct results (the same
+checksums as on the host): 8 goroutines with channels and a mutex on 7
+threads, 36 garbage collection cycles, timers and sleep, 200,000 `getpid`
+calls.
+
+| Measurement | Guest EL1 | The same program on macOS |
+|---|---|---|
+| 200,000 SHA-256 hashes (no system call) | 9.3 ms | 11.6 ms |
+| 20,000 hashes on 8 goroutines (the guest sees 4 CPUs) | 21 to 37 ms | 34 ms |
+| One host service call (`getpid`) | 0.79 µs | 13 ns (a macOS system call) |
+
+The program used 26 different Linux system calls. The probe implements
+them in about 300 lines: `mmap`, `munmap`, `madvise`, `futex`, `clone`,
+`exit`, `nanosleep`, `clock_gettime`, `sched_yield`, `sched_getaffinity`,
+`getrandom`, `write`, `read`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`,
+`eventfd2`, and calls that only return (signals, `mprotect`, `fcntl`).
+
+Not in this probe, and necessary for a Sentry:
+
+-   **Signals.** The Go runtime uses a signal to stop a goroutine that does
+    not yield (`tgkill`), and the Sentry uses signals for faults in
+    `safecopy`. The probe ignores them. A real layer must deliver an
+    exception or an interrupt to EL1 and start the handler of the Go
+    runtime.
+-   **Memory protection.** All RAM is read, write and execute. `mprotect`
+    and `PROT_NONE` do nothing, so a nil pointer does not fault.
+-   **Release of memory.** `madvise` only writes zeros. Pages stay
+    committed (Phase 0 probe 6).
+-   **Files and sockets.** The Sentry needs host file descriptors for the
+    gofer, the network proxy, memory files and control. The layer must
+    give them to the guest with `read`, `write`, `sendmsg`, `recvmsg` with
+    descriptors, `epoll`, and `mmap` of files into guest memory.
+-   **More threads than vCPUs.** The VM has 64 vCPUs. The probe gives each
+    thread one.
+-   **An application at EL0 under this program.** The stage-1 map has one
+    address space.
+
 ## What is not tested
 
--   Go code and the Go runtime at EL1. The probe ran C functions only.
+-   The Go runtime at EL1 in design B (darwin build). For design C, probe
+    12 ran it.
 -   More than one thread, and the stop of a running vCPU in this model.
 -   The mode switch with all registers, and its cost.
 -   The tracking of address space changes (design B).
 -   The count of each host system call of the Sentry, by name.
 
-## Recommended next steps
+## Next steps
 
-Step 1 (measure the possible gain) is done; see "Measured gain".
+The goal is a Sentry inside the VM (decision of 2026-12-30). Steps, each
+with a result that can be checked:
 
-The short-term goal of the port is Python. For the Python workloads the
-estimated saving of an in-guest Sentry is 8% to 15%, for a design that
-replaces most of the platform. That does not justify the work now.
+1.  **Done: the Go runtime at EL1** (probe 12).
+2.  **An application at EL0 under a Go program at EL1.** The EL1 program
+    makes page tables for an EL0 program, enters it with `ERET`, and
+    handles its system calls with no exit. This is the `ring0` and
+    `pagetables` code of the KVM platform with no bluepill. Measure the
+    cost of an application system call (the floor is 22 ns).
+3.  **Signals and faults at EL1**, so that the Go runtime can stop
+    goroutines and `safecopy` works.
+4.  **Count what the Linux Sentry needs from the host.** Start
+    `runsc boot` of a `linux/arm64` build on the layer, log each system
+    call that is not there, and add them in the order of need. The seccomp
+    filter of the Sentry lists about 90.
+5.  **Files and sockets** for the gofer and the network proxy, then a
+    container.
 
-1.  **Reduce the cost in the current design first.** Find where the time
-    goes for `py-http`: the host thread sleep and wake for each `futex`, and
-    the 3.8 µs per entry. Lazy FP state and a cheaper hand-off are the known
-    items. Measure again with the same harness.
-2.  **Start a spike for design C only if a workload with many small system
-    calls becomes a goal** (database, file-heavy build). There the gain is
-    1.6 to 2.7 times. The spike: start a static `linux/arm64` Go program at
-    EL1 with a host service loop, and count the system calls that it needs.
-3.  **Do not start design B.** The address space tracking (item 1) has no
-    complete solution, and the private macOS details (item 3) make each
-    macOS update a risk.
+Steps 2 and 3 are in the probe (C host, small Go guest). Step 4 is where
+the layer becomes a part of `runsc`.

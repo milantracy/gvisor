@@ -181,8 +181,13 @@ for Redis and Node.js, and 38% to 63% for file and SQLite workloads. The
 Sentry makes 0.5 to 1.2 host system calls for each application system call
 in the network workloads. Recommendation: reduce the cost in the current
 design first (`py-http`: thread sleep and wake for `futex`, 3.8 µs per
-entry); spike design C only if a workload with many small system calls
-becomes a goal. No decision yet.
+entry); that is done, see below. Decision of 2026-12-30: the goal is a
+Sentry inside the VM, as on KVM. Design C is the way. Probe 12 (`el1go`,
+probe branch `e5adc6939`) runs a static `linux/arm64` Go program at guest
+EL1 with the host as the system call layer: correct results, CPU speed as
+on the host, 0.79 µs for a host service call, 26 system calls. Next: an
+application at EL0 under a Go program at EL1 (step 2 of "Next steps" in
+`in-guest-sentry-feasibility.md`).
 
 Next steps:
 
