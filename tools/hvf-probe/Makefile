@@ -91,5 +91,15 @@ $(OUT)/el1-platform.test: el1linux/sentry-el1.patch | $(OUT)
 run-el1-platform: $(OUT)/el1linux $(OUT)/el1-platform.test
 	./$(OUT)/el1linux $(OUT)/el1-platform.test -test.v -test.bench . -test.cpu 1,4
 
+# A container: the Sentry at EL1 with an application at EL0. The root file
+# system is an EROFS image with one Go program.
+$(OUT)/hello.erofs: el1linux/hello/main.go el1linux/mkerofs.py | $(OUT)
+	mkdir -p $(OUT)/rootfs-hello/bin $(OUT)/rootfs-hello/tmp $(OUT)/rootfs-hello/etc
+	cd el1linux/hello && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o $(CURDIR)/$(OUT)/rootfs-hello/bin/hello main.go
+	python3 -I el1linux/mkerofs.py $(OUT)/rootfs-hello $@
+
+run-el1linux-container: $(OUT)/el1linux $(OUT)/el1linux-sentry $(OUT)/hello.erofs
+	python3 -I el1linux/run.py $(OUT)/el1linux $(OUT)/el1linux-sentry $(OUT)/run $(OUT)/hello.erofs /bin/hello
+
 run-el1linux-sentry: $(OUT)/el1linux $(OUT)/el1linux-sentry
 	python3 -I el1linux/boot.py $(CURDIR)/$(OUT)/el1linux $(CURDIR)/$(OUT)/el1linux-sentry $(CURDIR)/$(OUT)/el1linux-boot

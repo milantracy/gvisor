@@ -570,10 +570,10 @@ index 0000000000..29796c2dba
 +}
 diff --git a/pkg/sentry/platform/el1/el1_arm64.s b/pkg/sentry/platform/el1/el1_arm64.s
 new file mode 100644
-index 0000000000..b45696fac3
+index 0000000000..f546f3ea7a
 --- /dev/null
 +++ b/pkg/sentry/platform/el1/el1_arm64.s
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,63 @@
 +// Copyright 2026 The gVisor Authors.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -600,12 +600,17 @@ index 0000000000..b45696fac3
 +
 +// func enterApp(enter, st, vbar uintptr)
 +//
-+// enterApp sets the vectors, saves the registers that Go code needs in the
++// enterApp sets the vectors and the access of the application to the
++// counters, saves the registers that Go code needs in the
 +// state at st, and jumps to the enter code with st in R0. The stub code
 +// returns to the caller of enterApp.
 +TEXT ·enterApp(SB),NOSPLIT,$0-24
 +	MOVD vbar+16(FP), R2
 +	MSR R2, VBAR_EL1
++	// CNTKCTL_EL1: the application can read the counters (EL0PCTEN and
++	// EL0VCTEN). The vDSO reads the virtual counter.
++	MOVD $3, R2
++	WORD $0xd518e102 // MSR R2, CNTKCTL_EL1
 +	ISB $15
 +	MOVD enter+0(FP), R1
 +	MOVD st+8(FP), R0
@@ -634,10 +639,10 @@ index 0000000000..b45696fac3
 +	RET
 diff --git a/pkg/sentry/platform/el1/el1_test.go b/pkg/sentry/platform/el1/el1_test.go
 new file mode 100644
-index 0000000000..8687d165b4
+index 0000000000..7909172391
 --- /dev/null
 +++ b/pkg/sentry/platform/el1/el1_test.go
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,497 @@
 +// Copyright 2026 The gVisor Authors.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -845,6 +850,19 @@ index 0000000000..8687d165b4
 +		}
 +		// Go code of the test used floating-point registers in between.
 +		_ = float64(i) * 1.5
++	}
++}
++
++// TestCounter checks that the application can read the virtual counter, as
++// the vDSO does.
++func TestCounter(t *testing.T) {
++	a := newApp(t, 0xd53be040 /* mrs x0, cntvct_el0 */, insnSVC, insnBBack2)
++	a.syscall()
++	first := a.ac.Regs.Regs[0]
++	time.Sleep(time.Millisecond)
++	a.syscall()
++	if second := a.ac.Regs.Regs[0]; first == 0 || second <= first {
++		t.Errorf("counter: got %d, then %d", first, second)
 +	}
 +}
 +

@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -39,11 +40,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -101,6 +105,11 @@ enum {
   L_getgid = 176, L_getegid = 177, L_gettid = 178, L_sysinfo = 179,
   L_brk = 214, L_munmap = 215, L_mremap = 216, L_clone = 220, L_execve = 221,
   L_mmap = 222, L_mprotect = 226, L_mincore = 232, L_madvise = 233,
+  L_socket = 198, L_socketpair = 199, L_bind = 200, L_listen = 201,
+  L_accept = 202, L_connect = 203, L_getsockname = 204, L_getpeername = 205,
+  L_sendto = 206, L_recvfrom = 207, L_setsockopt = 208, L_getsockopt = 209,
+  L_shutdown = 210, L_sendmsg = 211, L_recvmsg = 212, L_accept4 = 242,
+  L_recvmmsg = 243, L_sendmmsg = 269, L_seccomp = 277, L_mseal = 462,
   L_prlimit64 = 261, L_getrandom = 278, L_memfd_create = 279,
   L_membarrier = 283, L_rseq = 293, L_faccessat2 = 439,
 };
@@ -182,6 +191,8 @@ struct gthread {
   uint64_t alt_sp, alt_size;
   uint32_t alt_flags;
   bool irq;  // A virtual IRQ is pending for the next run.
+  // The kqueue that the thread waits on in epoll_pwait, plus 1. 0: none.
+  _Atomic int wait_kq;
 };
 
 #define MAX_THREADS 4096
@@ -346,6 +357,7 @@ struct vma {
   int prot;
   struct memfile* file;  // NULL: private memory.
   uint64_t off;
+  bool sealed;  // mseal: the area cannot change or go away.
 };
 static struct vma* vmas;
 static int nvma, capvma;
@@ -387,6 +399,13 @@ static void vma_split(uint64_t addr) {
 static bool range_free(uint64_t start, uint64_t end) {
   int i = vma_lower(start);
   return i == nvma || vmas[i].start >= end;
+}
+
+static bool range_sealed(uint64_t start, uint64_t end) {
+  for (int i = vma_lower(start); i < nvma && vmas[i].start < end; i++) {
+    if (vmas[i].sealed) return true;
+  }
+  return false;
 }
 
 struct clear_arg {
@@ -612,6 +631,10 @@ static int64_t do_mmap(struct gthread* t, uint64_t addr, uint64_t len, int prot,
       pthread_mutex_unlock(&mm_mu);
       return -L_EEXIST;
     }
+    if (range_sealed(addr, addr + len)) {
+      pthread_mutex_unlock(&mm_mu);
+      return -L_EPERM;
+    }
     flush = unmap_range(addr, addr + len);
   } else {
     addr = find_range(addr, len);
@@ -645,10 +668,37 @@ static int64_t do_mmap(struct gthread* t, uint64_t addr, uint64_t len, int prot,
 static int64_t do_munmap(struct gthread* t, uint64_t addr, uint64_t len) {
   if ((addr & (PAGE - 1)) || len == 0 || addr + len > TASK_SIZE) return -L_EINVAL;
   pthread_mutex_lock(&mm_mu);
+  if (range_sealed(addr, addr + round_up(len))) {
+    pthread_mutex_unlock(&mm_mu);
+    return -L_EPERM;
+  }
   bool flush = unmap_range(addr, addr + round_up(len));
   guest_flush(flush ? t : NULL);
   pthread_mutex_unlock(&mm_mu);
   return 0;
+}
+
+// mseal: the areas of the range cannot change. All of the range must have
+// areas.
+static int64_t do_mseal(uint64_t addr, uint64_t len, uint64_t flags) {
+  if ((addr & (PAGE - 1)) || flags != 0 || addr + len > TASK_SIZE || addr + len < addr) return -L_EINVAL;
+  uint64_t end = addr + round_up(len), at = addr;
+  int64_t ret = 0;
+  pthread_mutex_lock(&mm_mu);
+  for (int i = vma_lower(addr); at < end; i++) {
+    if (i == nvma || vmas[i].start > at) {
+      ret = -L_ENOMEM;
+      break;
+    }
+    at = vmas[i].end;
+  }
+  if (ret == 0) {
+    vma_split(addr);
+    vma_split(end);
+    for (int i = vma_lower(addr); i < nvma && vmas[i].start < end; i++) vmas[i].sealed = true;
+  }
+  pthread_mutex_unlock(&mm_mu);
+  return ret;
 }
 
 static void pte_protect(uint64_t* pte, void* arg) {
@@ -660,6 +710,10 @@ static int64_t do_mprotect(struct gthread* t, uint64_t addr, uint64_t len, int p
   if ((addr & (PAGE - 1)) || addr + len > TASK_SIZE) return -L_EINVAL;
   uint64_t end = addr + round_up(len);
   pthread_mutex_lock(&mm_mu);
+  if (range_sealed(addr, end)) {
+    pthread_mutex_unlock(&mm_mu);
+    return -L_EPERM;
+  }
   vma_split(addr);
   vma_split(end);
   for (int i = vma_lower(addr); i < nvma && vmas[i].start < end; i++) {
@@ -678,6 +732,13 @@ static int64_t do_dontneed(struct gthread* t, uint64_t addr, uint64_t len) {
   uint64_t end = addr + round_up(len);
   bool flush = false;
   pthread_mutex_lock(&mm_mu);
+  // A sealed area that the program cannot write keeps its content.
+  for (int i = vma_lower(addr); i < nvma && vmas[i].start < end; i++) {
+    if (vmas[i].sealed && !(vmas[i].prot & 2)) {
+      pthread_mutex_unlock(&mm_mu);
+      return -L_EPERM;
+    }
+  }
   for (int i = vma_lower(addr); i < nvma && vmas[i].start < end; i++) {
     struct clear_arg a = {.private = vmas[i].file == NULL};
     pte_range(vmas[i].start > addr ? vmas[i].start : addr, vmas[i].end < end ? vmas[i].end : end, pte_clear, &a);
@@ -762,12 +823,23 @@ static int64_t do_alloc_contig(uint64_t len) {
 
 // ---- File descriptors.
 
+// FD_HOST: a file, pipe or socket of the host. FD_EVENT: an eventfd, made
+// from a counter and a host pipe that has a byte while the counter is not
+// zero. FD_EPOLL: an epoll instance, made from a host kqueue. FD_MEMFD: a
+// memory file.
 enum fd_kind { FD_FREE, FD_HOST, FD_EVENT, FD_EPOLL, FD_MEMFD };
+struct evobj {
+  pthread_mutex_t mu;
+  uint64_t count;
+  int rd, wr;
+};
 struct gfd {
   enum fd_kind kind;
   int host;
   struct memfile* file;
   uint64_t pos;
+  struct evobj* ev;
+  bool nonblock;
 };
 #define MAX_FDS 1024
 static pthread_mutex_t fd_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -795,6 +867,15 @@ static struct gfd* fd_get(int fd) {
 static struct memfile* fd_memfile(int fd) {
   struct gfd* f = fd_get(fd);
   return f && f->kind == FD_MEMFD ? f->file : NULL;
+}
+
+// Returns the host file that is ready when the file is ready, or -1.
+static int fd_pollable(int fd) {
+  struct gfd* f = fd_get(fd);
+  if (!f) return -1;
+  if (f->kind == FD_HOST || f->kind == FD_EPOLL) return f->host;
+  if (f->kind == FD_EVENT) return f->ev->rd;
+  return -1;
 }
 
 static int fd_host(int fd) {
@@ -941,13 +1022,62 @@ static int64_t futex_wake(uint64_t addr, uint32_t n) {
   return woke;
 }
 
-// ---- epoll with one eventfd. The Go runtime waits in epoll_pwait for
-// timers, and writes to the eventfd to stop the wait.
+// ---- eventfd, epoll, sockets.
 
-static pthread_mutex_t ep_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t ep_cond = PTHREAD_COND_INITIALIZER;
-static bool ep_pending;
-static uint64_t ep_data;
+static int64_t event_io(struct gfd* f, uint64_t va, bool wr) {
+  struct evobj* ev = f->ev;
+  uint64_t v;
+  char byte = 0;
+  if (wr) {
+    if (!copy_in(va, &v, 8)) return -L_EFAULT;
+    pthread_mutex_lock(&ev->mu);
+    if (ev->count == 0 && v != 0) (void)!write(ev->wr, &byte, 1);
+    ev->count += v;
+    pthread_mutex_unlock(&ev->mu);
+    return 8;
+  }
+  for (;;) {
+    pthread_mutex_lock(&ev->mu);
+    v = ev->count;
+    if (v != 0) {
+      ev->count = 0;
+      (void)!read(ev->rd, &byte, 1);
+    }
+    pthread_mutex_unlock(&ev->mu);
+    if (v != 0) return copy_out(va, &v, 8) ? 8 : -L_EFAULT;
+    if (f->nonblock) return -L_EAGAIN;
+    struct pollfd p = {.fd = ev->rd, .events = POLLIN};
+    if (poll(&p, 1, -1) < 0) return lerr(errno);
+  }
+}
+
+static int64_t do_eventfd(uint64_t init, uint64_t flags) {
+  int p[2];
+  if (pipe(p) != 0) return lerr(errno);
+  fcntl(p[0], F_SETFL, O_NONBLOCK);
+  fcntl(p[1], F_SETFL, O_NONBLOCK);
+  struct evobj* ev = calloc(1, sizeof(*ev));
+  pthread_mutex_init(&ev->mu, NULL);
+  ev->rd = p[0];
+  ev->wr = p[1];
+  ev->count = init;
+  char byte = 0;
+  if (init != 0) (void)!write(ev->wr, &byte, 1);
+  int fd = fd_new(FD_EVENT, -1, NULL, 0);
+  if (fd >= 0) {
+    fds[fd].ev = ev;
+    fds[fd].nonblock = flags & 04000;
+  }
+  return fd;
+}
+
+#define L_EPOLLIN 0x1u
+#define L_EPOLLOUT 0x4u
+#define L_EPOLLERR 0x8u
+#define L_EPOLLHUP 0x10u
+#define L_EPOLLRDHUP 0x2000u
+#define L_EPOLLONESHOT (1u << 30)
+#define L_EPOLLET (1u << 31)
 
 struct l_epoll_event {
   uint32_t events;
@@ -955,32 +1085,343 @@ struct l_epoll_event {
   uint64_t data;
 };
 
-static int64_t epoll_wait_event(struct gthread* t, uint64_t events, int64_t timeout_ms) {
-  int64_t n = 0;
-  pthread_mutex_lock(&ep_mu);
-  if (!ep_pending && timeout_ms != 0 && !sig_ready(t)) {
-    if (timeout_ms < 0) {
-      while (!ep_pending && !sig_ready(t)) pthread_cond_wait(&ep_cond, &ep_mu);
-    } else {
-      struct timespec rel = {.tv_sec = timeout_ms / 1000, .tv_nsec = (timeout_ms % 1000) * 1000000};
-      pthread_cond_timedwait_relative_np(&ep_cond, &ep_mu, &rel);
-    }
-  }
-  struct l_epoll_event e = {.events = 1 /* EPOLLIN */, .data = ep_data};
-  if (ep_pending) {
-    n = copy_out(events, &e, sizeof(e)) ? 1 : -L_EFAULT;
-  } else if (sig_ready(t)) {
-    n = -L_EINTR;
-  }
-  pthread_mutex_unlock(&ep_mu);
-  return n;
+static int64_t do_epoll_create(void) {
+  int kq = kqueue();
+  if (kq < 0) return lerr(errno);
+  // The event that stops a wait when a signal comes.
+  struct kevent ke;
+  EV_SET(&ke, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  kevent(kq, &ke, 1, NULL, 0, NULL);
+  return fd_new(FD_EPOLL, kq, NULL, 0);
 }
 
-static void event_set(bool pending) {
-  pthread_mutex_lock(&ep_mu);
-  ep_pending = pending;
-  if (pending) pthread_cond_broadcast(&ep_cond);
-  pthread_mutex_unlock(&ep_mu);
+static int64_t do_epoll_ctl(int epfd, int op, int fd, uint64_t evp) {
+  struct gfd* e = fd_get(epfd);
+  struct gfd* f = fd_get(fd);
+  if (!e || !f || e->kind != FD_EPOLL) return -L_EBADF;
+  int host = fd_pollable(fd);
+  struct stat st;
+  // EPERM is the result of Linux for a file that epoll cannot wait for.
+  if (host < 0 || (f->kind == FD_HOST && fstat(host, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)))) {
+    return -L_EPERM;
+  }
+  struct l_epoll_event ev = {0, 0, 0};
+  const int ctl_del = 2;
+  if (op != ctl_del && !copy_in(evp, &ev, sizeof(ev))) return -L_EFAULT;
+  uint16_t flags = EV_ADD | ((ev.events & L_EPOLLET) ? EV_CLEAR : 0) | ((ev.events & L_EPOLLONESHOT) ? EV_ONESHOT : 0);
+  struct kevent ke;
+  bool rd = ev.events & (L_EPOLLIN | L_EPOLLRDHUP), wr = ev.events & L_EPOLLOUT;
+  EV_SET(&ke, host, EVFILT_READ, rd ? flags : EV_DELETE, 0, 0, (void*)ev.data);
+  if (kevent(e->host, &ke, 1, NULL, 0, NULL) < 0 && rd) return lerr(errno);
+  EV_SET(&ke, host, EVFILT_WRITE, wr ? flags : EV_DELETE, 0, 0, (void*)ev.data);
+  if (kevent(e->host, &ke, 1, NULL, 0, NULL) < 0 && wr) return lerr(errno);
+  return 0;
+}
+
+static int64_t do_epoll_wait(struct gthread* t, int epfd, uint64_t out, int max, int64_t timeout_ms) {
+  struct gfd* e = fd_get(epfd);
+  if (!e || e->kind != FD_EPOLL) return -L_EBADF;
+  struct kevent kev[64];
+  if (max > 64) max = 64;
+  int64_t ret;
+  atomic_store(&t->wait_kq, e->host + 1);
+  for (;;) {
+    if (sig_ready(t)) {
+      ret = -L_EINTR;
+      break;
+    }
+    struct timespec ts = {.tv_sec = timeout_ms / 1000, .tv_nsec = (timeout_ms % 1000) * 1000000};
+    int n = kevent(e->host, NULL, 0, kev, max, timeout_ms < 0 ? NULL : &ts);
+    if (n < 0) {
+      ret = lerr(errno);
+      break;
+    }
+    int cnt = 0;
+    for (int i = 0; i < n; i++) {
+      if (kev[i].filter == EVFILT_USER) continue;
+      struct l_epoll_event ev = {.data = (uint64_t)kev[i].udata};
+      bool eof = kev[i].flags & EV_EOF;
+      if (kev[i].filter == EVFILT_READ) ev.events = L_EPOLLIN | (eof ? L_EPOLLRDHUP | L_EPOLLHUP : 0);
+      else ev.events = L_EPOLLOUT | (eof ? L_EPOLLERR | L_EPOLLHUP : 0);
+      if (!copy_out(out + (uint64_t)cnt * sizeof(ev), &ev, sizeof(ev))) {
+        atomic_store(&t->wait_kq, 0);
+        return -L_EFAULT;
+      }
+      cnt++;
+    }
+    if (cnt > 0 || n == 0) {
+      ret = cnt;
+      break;
+    }
+  }
+  atomic_store(&t->wait_kq, 0);
+  return ret;
+}
+
+static void set_fd_flags(int host, uint64_t l_flags) {
+  if (l_flags & 04000) fcntl(host, F_SETFL, fcntl(host, F_GETFL) | O_NONBLOCK);
+  fcntl(host, F_SETFD, FD_CLOEXEC);
+}
+
+// Makes a host address from a Linux address. Only AF_UNIX with a path.
+static int64_t sockaddr_in(uint64_t va, uint64_t len, struct sockaddr_un* un) {
+  uint8_t buf[110];
+  if (len < 3 || len > sizeof(buf) || !copy_in(va, buf, len)) return -L_EINVAL;
+  if (buf[0] != AF_UNIX || buf[1] != 0) return -97;  // EAFNOSUPPORT
+  if (len - 2 >= sizeof(un->sun_path)) return -36;   // ENAMETOOLONG
+  memset(un, 0, sizeof(*un));
+  un->sun_family = AF_UNIX;
+  memcpy(un->sun_path, buf + 2, len - 2);
+  un->sun_len = (uint8_t)sizeof(*un);
+  return 0;
+}
+
+// Writes the address of a socket with no name.
+static bool sockaddr_out(uint64_t va, uint64_t lenp) {
+  uint32_t len;
+  uint16_t family = AF_UNIX;
+  if (!va || !lenp) return true;
+  if (!copy_in(lenp, &len, 4)) return false;
+  if (len >= 2 && !copy_out(va, &family, 2)) return false;
+  len = 2;
+  return copy_out(lenp, &len, 4);
+}
+
+// Linux message flags.
+#define L_MSG_PEEK 0x2
+#define L_MSG_CTRUNC 0x8
+#define L_MSG_TRUNC 0x20
+#define L_MSG_DONTWAIT 0x40
+#define L_MSG_EOR 0x80
+#define L_MSG_WAITALL 0x100
+
+static int msg_flags_in(uint64_t l) {
+  return ((l & L_MSG_PEEK) ? MSG_PEEK : 0) | ((l & L_MSG_DONTWAIT) ? MSG_DONTWAIT : 0) |
+         ((l & L_MSG_WAITALL) ? MSG_WAITALL : 0) | ((l & L_MSG_EOR) ? MSG_EOR : 0) |
+         ((l & L_MSG_TRUNC) ? MSG_TRUNC : 0);
+}
+
+struct l_msghdr {
+  uint64_t name;
+  uint32_t namelen, pad;
+  uint64_t iov, iovlen;
+  uint64_t control, controllen;
+  int32_t flags, pad2;
+};
+struct l_cmsghdr {
+  uint64_t len;
+  int32_t level, type;
+};
+#define L_SOL_SOCKET 1
+#define MAX_PASS_FDS 32
+
+// sendmsg and recvmsg. File descriptors in a control message (SCM_RIGHTS)
+// change between the numbers of the program and the numbers of the host.
+static int64_t do_msg(bool send, int fd, uint64_t msgp, uint64_t l_flags) {
+  int host = fd_host(fd);
+  struct l_msghdr m;
+  if (host < 0) return -L_EBADF;
+  if (!copy_in(msgp, &m, sizeof(m))) return -L_EFAULT;
+  struct iovec iov[MAX_IOV];
+  int cnt = 0;
+  for (uint64_t i = 0; i < m.iovlen && cnt < MAX_IOV; i++) {
+    uint64_t v[2];
+    size_t got;
+    if (!copy_in(m.iov + i * 16, v, 16)) return -L_EFAULT;
+    if (v[1] == 0) continue;
+    struct iovec part[MAX_IOV];
+    int n = uiov(v[0], v[1], !send, part, &got);
+    if (n < 0) return -L_EFAULT;
+    for (int k = 0; k < n && cnt < MAX_IOV; k++) iov[cnt++] = part[k];
+    if (got < v[1]) break;
+  }
+  union {
+    struct cmsghdr hdr;
+    uint8_t buf[CMSG_SPACE(MAX_PASS_FDS * sizeof(int))];
+  } ctl;
+  struct msghdr h = {.msg_iov = iov, .msg_iovlen = cnt};
+  if (send) {
+    if (m.control && m.controllen >= sizeof(struct l_cmsghdr)) {
+      struct l_cmsghdr c;
+      int32_t gfds[MAX_PASS_FDS];
+      if (!copy_in(m.control, &c, sizeof(c))) return -L_EFAULT;
+      uint64_t n = (c.len - sizeof(c)) / 4;
+      if (c.level != L_SOL_SOCKET || c.type != SCM_RIGHTS || n > MAX_PASS_FDS) return -L_EINVAL;
+      if (!copy_in(m.control + sizeof(c), gfds, n * 4)) return -L_EFAULT;
+      int* hfds = (int*)CMSG_DATA(&ctl.hdr);
+      for (uint64_t i = 0; i < n; i++) {
+        hfds[i] = fd_pollable(gfds[i]);
+        if (hfds[i] < 0) return -L_EBADF;
+      }
+      ctl.hdr.cmsg_level = SOL_SOCKET;
+      ctl.hdr.cmsg_type = SCM_RIGHTS;
+      ctl.hdr.cmsg_len = (socklen_t)CMSG_LEN(n * sizeof(int));
+      h.msg_control = ctl.buf;
+      h.msg_controllen = (socklen_t)CMSG_SPACE(n * sizeof(int));
+    }
+    ssize_t r = sendmsg(host, &h, msg_flags_in(l_flags));
+    return r < 0 ? lerr(errno) : r;
+  }
+  if (m.control && m.controllen > 0) {
+    h.msg_control = ctl.buf;
+    h.msg_controllen = sizeof(ctl.buf);
+  }
+  ssize_t r = recvmsg(host, &h, msg_flags_in(l_flags));
+  if (r < 0) return lerr(errno);
+  uint64_t outlen = 0;
+  m.flags = ((h.msg_flags & MSG_TRUNC) ? L_MSG_TRUNC : 0) | ((h.msg_flags & MSG_CTRUNC) ? L_MSG_CTRUNC : 0) |
+            ((h.msg_flags & MSG_EOR) ? L_MSG_EOR : 0);
+  for (struct cmsghdr* c = h.msg_controllen ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    int* hfds = (int*)CMSG_DATA(c);
+    int32_t gfds[MAX_PASS_FDS];
+    for (size_t i = 0; i < n; i++) {
+      fcntl(hfds[i], F_SETFD, FD_CLOEXEC);
+      gfds[i] = fd_new(FD_HOST, hfds[i], NULL, 0);
+    }
+    struct l_cmsghdr lc = {.len = sizeof(lc) + n * 4, .level = L_SOL_SOCKET, .type = SCM_RIGHTS};
+    if (outlen + ((lc.len + 7) & ~7ULL) > m.controllen) {
+      m.flags |= L_MSG_CTRUNC;
+      for (size_t i = 0; i < n; i++) {
+        close(hfds[i]);
+        fds[gfds[i]].kind = FD_FREE;
+      }
+      continue;
+    }
+    if (!copy_out(m.control + outlen, &lc, sizeof(lc)) || !copy_out(m.control + outlen + sizeof(lc), gfds, n * 4)) {
+      return -L_EFAULT;
+    }
+    outlen += (lc.len + 7) & ~7ULL;
+  }
+  m.controllen = outlen;
+  m.namelen = 0;
+  if (!copy_out(msgp, &m, sizeof(m))) return -L_EFAULT;
+  return r;
+}
+
+static int64_t do_socket_call(uint64_t nr, uint64_t a[6]) {
+  struct sockaddr_un un;
+  int host = nr == L_socket || nr == L_socketpair ? 0 : fd_host((int)a[0]);
+  if (host < 0) return -L_EBADF;
+  switch (nr) {
+    case L_socket: {
+      if (a[0] != AF_UNIX) return -97;  // EAFNOSUPPORT
+      int s = socket(AF_UNIX, (int)(a[1] & 0xf), 0);
+      if (s < 0) return lerr(errno);
+      set_fd_flags(s, a[1]);
+      return fd_new(FD_HOST, s, NULL, 0);
+    }
+    case L_socketpair: {
+      int sv[2];
+      if (a[0] != AF_UNIX) return -97;
+      if (socketpair(AF_UNIX, (int)(a[1] & 0xf), 0, sv) != 0) return lerr(errno);
+      set_fd_flags(sv[0], a[1]);
+      set_fd_flags(sv[1], a[1]);
+      int32_t g[2] = {fd_new(FD_HOST, sv[0], NULL, 0), fd_new(FD_HOST, sv[1], NULL, 0)};
+      return copy_out(a[3], g, sizeof(g)) ? 0 : -L_EFAULT;
+    }
+    case L_bind:
+    case L_connect: {
+      int64_t r = sockaddr_in(a[1], a[2], &un);
+      if (r != 0) return r;
+      r = nr == L_bind ? bind(host, (struct sockaddr*)&un, sizeof(un)) : connect(host, (struct sockaddr*)&un, sizeof(un));
+      return r < 0 ? lerr(errno) : 0;
+    }
+    case L_listen:
+      return listen(host, (int)a[1]) ? lerr(errno) : 0;
+    case L_shutdown:
+      return shutdown(host, (int)a[1]) ? lerr(errno) : 0;
+    case L_accept:
+    case L_accept4: {
+      int s = accept(host, NULL, NULL);
+      if (s < 0) return lerr(errno);
+      // The new socket of the host has the flags of the first socket.
+      fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK);
+      set_fd_flags(s, nr == L_accept4 ? a[3] : 0);
+      if (!sockaddr_out(a[1], a[2])) {
+        close(s);
+        return -L_EFAULT;
+      }
+      return fd_new(FD_HOST, s, NULL, 0);
+    }
+    case L_getsockname:
+    case L_getpeername:
+      return sockaddr_out(a[1], a[2]) ? 0 : -L_EFAULT;
+    case L_sendto:
+    case L_recvfrom: {
+      struct iovec iov[MAX_IOV];
+      size_t got;
+      bool send = nr == L_sendto;
+      int cnt = uiov(a[1], a[2], !send, iov, &got);
+      if (cnt < 0) return a[2] == 0 ? 0 : -L_EFAULT;
+      struct msghdr h = {.msg_iov = iov, .msg_iovlen = cnt};
+      ssize_t r = send ? sendmsg(host, &h, msg_flags_in(a[3])) : recvmsg(host, &h, msg_flags_in(a[3]));
+      return r < 0 ? lerr(errno) : r;
+    }
+    case L_sendmsg:
+    case L_recvmsg:
+      return do_msg(nr == L_sendmsg, (int)a[0], a[1], a[2]);
+    case L_sendmmsg:
+    case L_recvmmsg: {
+      // One message for each call. Linux permits a smaller count than the
+      // program gave.
+      if (a[2] == 0) return 0;
+      int64_t r = do_msg(nr == L_sendmmsg, (int)a[0], a[1], a[3]);
+      if (r < 0) return r;
+      uint32_t len = (uint32_t)r;
+      return copy_out(a[1] + sizeof(struct l_msghdr), &len, 4) ? 1 : -L_EFAULT;
+    }
+    case L_setsockopt:
+      return 0;
+    case L_getsockopt: {
+      // SOL_SOCKET options of Linux: SO_TYPE 3, SO_ERROR 4, SO_SNDBUF 7,
+      // SO_RCVBUF 8, SO_PEERCRED 17, SO_ACCEPTCONN 30, SO_DOMAIN 39.
+      uint32_t len;
+      int32_t val[3] = {0, 0, 0};
+      socklen_t hl = sizeof(int);
+      if (a[1] != L_SOL_SOCKET || !copy_in(a[4], &len, 4)) return -92;  // ENOPROTOOPT
+      uint32_t need = 4;
+      switch (a[2]) {
+        case 3: getsockopt(host, SOL_SOCKET, SO_TYPE, &val[0], &hl); break;
+        case 4: getsockopt(host, SOL_SOCKET, SO_ERROR, &val[0], &hl); break;
+        case 7: getsockopt(host, SOL_SOCKET, SO_SNDBUF, &val[0], &hl); break;
+        case 8: getsockopt(host, SOL_SOCKET, SO_RCVBUF, &val[0], &hl); break;
+        case 30: getsockopt(host, SOL_SOCKET, SO_ACCEPTCONN, &val[0], &hl); break;
+        case 39: val[0] = AF_UNIX; break;
+        case 17: need = 12; break;  // PID 0, UID 0, GID 0.
+        default: return -92;
+      }
+      if (len < need) return -L_EINVAL;
+      return copy_out(a[3], val, need) && copy_out(a[4], &need, 4) ? 0 : -L_EFAULT;
+    }
+  }
+  return -L_ENOSYS;
+}
+
+static int64_t do_ppoll(struct gthread* t, uint64_t fdsp, uint64_t n, uint64_t tsp) {
+  struct {
+    int32_t fd;
+    int16_t events, revents;
+  } l[64];
+  struct pollfd h[64];
+  struct l_timespec ts;
+  if (n > 64) return -L_EINVAL;
+  if (n && !copy_in(fdsp, l, n * 8)) return -L_EFAULT;
+  if (tsp && !copy_in(tsp, &ts, sizeof(ts))) return -L_EFAULT;
+  for (uint64_t i = 0; i < n; i++) {
+    h[i].fd = l[i].fd < 0 ? -1 : fd_pollable(l[i].fd);
+    // POLLIN, POLLPRI, POLLOUT, POLLERR, POLLHUP and POLLNVAL have the
+    // same values on the host.
+    h[i].events = l[i].events & 0x3f;
+    h[i].revents = 0;
+  }
+  if (sig_ready(t)) return -L_EINTR;
+  int r = poll(h, (nfds_t)n, tsp ? (int)(ts.sec * 1000 + ts.nsec / 1000000) : -1);
+  if (r < 0) return lerr(errno);
+  for (uint64_t i = 0; i < n; i++) l[i].revents = h[i].revents & 0x3f;
+  if (n && !copy_out(fdsp, l, n * 8)) return -L_EFAULT;
+  return r;
 }
 
 // ---- Signals.
@@ -1060,9 +1501,12 @@ static void post_signal(struct gthread* target, int sig) {
     if (w->t == target) pthread_cond_signal(&w->cond);
   }
   pthread_mutex_unlock(&futex_mu);
-  pthread_mutex_lock(&ep_mu);
-  pthread_cond_broadcast(&ep_cond);
-  pthread_mutex_unlock(&ep_mu);
+  int kq = atomic_load(&target->wait_kq);
+  if (kq != 0) {
+    struct kevent ke;
+    EV_SET(&ke, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    kevent(kq - 1, &ke, 1, NULL, 0, NULL);
+  }
   pthread_kill(target->pthread, SIGUSR1);
 }
 
@@ -1246,12 +1690,8 @@ static int64_t do_rw(uint64_t nr, uint64_t a[6]) {
   switch (f->kind) {
     case FD_HOST:
       return host_io(f->host, a[1], a[2], at ? (int64_t)a[3] : -1, write);
-    case FD_EVENT: {
-      uint64_t one = 1;
-      event_set(write);
-      if (!write && !copy_out(a[1], &one, 8)) return -L_EFAULT;
-      return 8;
-    }
+    case FD_EVENT:
+      return event_io(f, a[1], write);
     case FD_MEMFD: {
       int64_t r = memfile_io(f->file, a[1], a[2], at ? a[3] : f->pos, write);
       if (r > 0 && !at) f->pos += (uint64_t)r;
@@ -1427,7 +1867,11 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       if (!f) return -L_EBADF;
       struct gfd copy = *f;
       if (copy.kind == FD_HOST) copy.host = dup(copy.host);
-      if (nr == L_dup) return fd_new(copy.kind, copy.host, copy.file, 0);
+      if (nr == L_dup) {
+        int fd = fd_new(copy.kind, copy.host, copy.file, 0);
+        if (fd >= 0) fds[fd] = copy;
+        return fd;
+      }
       if (a[1] >= MAX_FDS) return -L_EBADF;
       uint64_t b[6] = {a[1]};
       do_syscall(t, L_close, b);
@@ -1437,11 +1881,24 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
     case L_fcntl: {
       struct gfd* f = fd_get((int)a[0]);
       if (!f) return -L_EBADF;
-      const uint64_t f_dupfd = 0, f_getfl = 3, f_dupfd_cloexec = 1030;
+      const uint64_t f_dupfd = 0, f_getfl = 3, f_setfl = 4, f_dupfd_cloexec = 1030, l_nonblock = 04000;
       if (a[1] == f_dupfd || a[1] == f_dupfd_cloexec) {
-        return fd_new(f->kind, f->kind == FD_HOST ? dup(f->host) : f->host, f->file, (int)a[2]);
+        int fd = fd_new(f->kind, f->kind == FD_HOST ? dup(f->host) : f->host, f->file, (int)a[2]);
+        if (fd >= 0) fds[fd].ev = f->ev;
+        return fd;
       }
-      if (a[1] == f_getfl) return 2;  // O_RDWR
+      if (a[1] == f_getfl) {
+        if (f->kind != FD_HOST) return 2 | (f->nonblock ? l_nonblock : 0);
+        int h = fcntl(f->host, F_GETFL);
+        return (h & O_ACCMODE) | ((h & O_NONBLOCK) ? l_nonblock : 0) | ((h & O_APPEND) ? 02000 : 0);
+      }
+      if (a[1] == f_setfl) {
+        f->nonblock = a[2] & l_nonblock;
+        if (f->kind == FD_HOST) {
+          int h = fcntl(f->host, F_GETFL) & ~O_NONBLOCK;
+          fcntl(f->host, F_SETFL, h | (f->nonblock ? O_NONBLOCK : 0));
+        }
+      }
       return 0;
     }
     case L_ioctl:
@@ -1453,24 +1910,24 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       return copy_out(a[0], g, sizeof(g)) ? 0 : -L_EFAULT;
     }
     case L_epoll_create1:
-      return fd_new(FD_EPOLL, -1, NULL, 0);
+      return do_epoll_create();
     case L_eventfd2:
-      return fd_new(FD_EVENT, -1, NULL, 0);
-    case L_epoll_ctl: {
-      struct gfd* f = fd_get((int)a[2]);
-      if (!f) return -L_EBADF;
-      // The probe can wait for the eventfd only. EPERM is the result for
-      // a file that epoll cannot wait for.
-      if (f->kind != FD_EVENT) return -L_EPERM;
-      struct l_epoll_event e;
-      if (a[3]) {
-        if (!copy_in(a[3], &e, sizeof(e))) return -L_EFAULT;
-        ep_data = e.data;
-      }
-      return 0;
-    }
+      return do_eventfd(a[0], a[1]);
+    case L_epoll_ctl:
+      return do_epoll_ctl((int)a[0], (int)a[1], (int)a[2], a[3]);
     case L_epoll_pwait:
-      return epoll_wait_event(t, a[1], (int32_t)a[3]);
+      return do_epoll_wait(t, (int)a[0], a[1], (int)a[2], (int32_t)a[3]);
+    case L_ppoll:
+      return do_ppoll(t, a[0], a[1], a[2]);
+    case L_socket: case L_socketpair: case L_bind: case L_listen: case L_accept: case L_connect:
+    case L_getsockname: case L_getpeername: case L_sendto: case L_recvfrom: case L_setsockopt:
+    case L_getsockopt: case L_shutdown: case L_sendmsg: case L_recvmsg: case L_accept4:
+    case L_recvmmsg: case L_sendmmsg:
+      return do_socket_call(nr, a);
+    case L_seccomp:
+      // The filter of the program has no function here: this layer is the
+      // limit of what the program can do.
+      return 0;
     case L_memfd_create: {
       struct memfile* f = calloc(1, sizeof(*f));
       return fd_new(FD_MEMFD, -1, f, 0);
@@ -1508,6 +1965,8 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       return do_munmap(t, a[0], a[1]);
     case L_mprotect:
       return do_mprotect(t, a[0], a[1], (int)a[2]);
+    case L_mseal:
+      return do_mseal(a[0], a[1], a[2]);
     case L_madvise: {
       const uint64_t dontneed = 4, madv_free = 8;
       if (a[2] == dontneed || a[2] == madv_free) return do_dontneed(t, a[0], a[1]);
@@ -1807,6 +2266,8 @@ struct elf_phdr {
   uint64_t offset, vaddr, paddr, filesz, memsz, align;
 };
 
+static uint64_t elf_phdr_va, elf_phnum;
+
 static uint64_t load_elf(const char* path) {
   int fd = open(path, O_RDONLY);
   struct stat st;
@@ -1826,7 +2287,11 @@ static uint64_t load_elf(const char* path) {
   }
   for (int i = 0; i < h->phnum; i++) {
     struct elf_phdr* p = (struct elf_phdr*)(f + h->phoff + (uint64_t)i * h->phentsize);
+    if (p->type == 6) elf_phdr_va = p->vaddr;  // PT_PHDR
     if (p->type != 1) continue;
+    if (elf_phdr_va == 0 && p->offset <= h->phoff && h->phoff < p->offset + p->filesz) {
+      elf_phdr_va = p->vaddr + h->phoff - p->offset;
+    }
     // ELF flags: 1 execute, 2 write, 4 read.
     int prot = (p->flags & 4 ? 1 : 0) | (p->flags & 2 ? 2 : 0) | (p->flags & 1 ? 4 : 0);
     uint64_t start = p->vaddr & ~(PAGE - 1), end = round_up(p->vaddr + p->memsz);
@@ -1836,6 +2301,7 @@ static uint64_t load_elf(const char* path) {
     if (trace) fprintf(trace, "# segment %#llx-%#llx, access %d\n", (unsigned long long)start, (unsigned long long)end, prot);
   }
   uint64_t entry = h->entry;
+  elf_phnum = h->phnum;
   munmap(f, (size_t)st.st_size);
   close(fd);
   return entry;
@@ -1865,7 +2331,9 @@ int main(int argc, char** argv) {
   for (int fd = 3; fd < 64; fd++) {
     if (fcntl(fd, F_GETFD) != -1) fds[fd] = (struct gfd){.kind = FD_HOST, .host = fd};
   }
-  signal(SIGUSR1, nop_handler);
+  // SIGUSR1 stops a system call of the host that waits. No SA_RESTART.
+  struct sigaction sa = {.sa_handler = nop_handler};
+  sigaction(SIGUSR1, &sa, NULL);
   signal(SIGPIPE, SIG_IGN);
   signal(SIGTERM, term_handler);
   CHECK(hv_vm_create(NULL));
@@ -1910,7 +2378,7 @@ int main(int argc, char** argv) {
   // The initial stack: argc, argv, envp, auxv.
   map_region(STACK_TOP - STACK_SIZE, STACK_TOP, 3, NULL, 0);
   uint64_t strs = STACK_TOP - 0x10000;
-  uint64_t init[64 + 12];
+  uint64_t init[64 + 24];
   int n = 0;
   if (argc - 1 > 64) {
     fprintf(stderr, "too many arguments\n");
@@ -1929,13 +2397,17 @@ int main(int argc, char** argv) {
   init[n++] = 0;  // The end of argv.
   init[n++] = 0;  // The end of envp.
   const uint64_t auxv[] = {
+      3, elf_phdr_va,  // AT_PHDR
+      4, 56,           // AT_PHENT
+      5, elf_phnum,    // AT_PHNUM
+      9, entry,        // AT_ENTRY
       6, PAGE,    // AT_PAGESZ
       16, 0x1fb,  // AT_HWCAP: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS
       25, strs,   // AT_RANDOM
       0, 0,       // AT_NULL
   };
   memcpy(&init[n], auxv, sizeof(auxv));
-  n += 8;
+  n += (int)(sizeof(auxv) / 8);
   uint64_t sp = (strs - (uint64_t)n * 8) & ~0xfULL;
   copy_out(sp, init, (size_t)n * 8);
 
