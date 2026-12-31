@@ -48,16 +48,23 @@ All branches are on the `milantracy` remote and start from `master`.
 |---|---|
 | `macos-port/research` | This directory: the feasibility study, notes, decisions, Phase 0 results, and status. |
 | `macos-port/probe` | `tools/hvf-probe/`: the Phase 0 C probes and the KVM counterpart of probe 1. `tools/hvf-probe/README.md` tells how to run them. |
-| `macos-port/prototype` | The implementation: darwin ports of the Linux-only packages, `pkg/hvf`, the `pagesize_16k` variant, the IPA registry, the `hvf` platform, `runsc/hvfboot`, and the `el1` platform with its host layer (`runsc/el1host`). It is to be split into upstream PRs. |
+| `macos-port/hvf` | **The implementation (since 2026-12-31).** One commit on a newer `master` (`5b39b1a8d9`), and commits after it. The Sentry runs inside the VM. The former `el1` platform has the name `hvf` here: `pkg/sentry/platform/hvf`, `runsc/hvfhost` (`gvisor_hvf_host`), `--config=hvf`. The earlier design (Sentry on the host) is not in this branch. Worktree on this Mac: `/Users/jing/workspace/gvisor-hvf`. New code goes here. |
+| `macos-port/hvf-legacy` | A copy of `macos-port/prototype` at `2738765526`: the earlier design, where `hvf` was the platform with the Sentry on the host, and `el1` the platform with the Sentry in the VM. No new commits. |
+| `macos-port/prototype` | The same commit as `macos-port/hvf-legacy`. No new commits. |
 
-`macos-port/darwin-shims` has all three in one history, and
-`macos-port/phase0-probe` and `macos-port/darwin-build` are earlier snapshots.
-They are kept until the split is confirmed, and get no new commits.
+Platform names follow the mechanism, as `kvm` and `systrap` do. Do not
+confuse the `hvf` of `macos-port/hvf` (Sentry in the VM) with the `hvf` of
+the two older branches (Sentry on the host).
+
+`macos-port/darwin-shims` has research, probe and prototype in one history,
+and `macos-port/phase0-probe` and `macos-port/darwin-build` are earlier
+snapshots. They get no new commits.
 
 ## Decisions already made (do not re-litigate without new data)
 
 - Hypervisor.framework only, Apple Silicon (arm64) only. ptrace and systrap cannot be ported; Intel Macs are end-of-life.
-- Phase 1 runs the Sentry on the host with a small EL1 stub in the guest (the maci0 fork's model). The in-guest Sentry (KVM model) is a Phase 3 spike whose measurements belong in Phase 0.
+- **The Sentry runs inside the VM, as with KVM on Linux (decided 2026-12-30, the only design of `macos-port/hvf` since 2026-12-31).** It is the Linux build of the Sentry at EL1, and a macOS host program does its Linux system calls. The items below about a Sentry on the host (EL1 stub, vCPU pool, `pagesize_16k`, IPA registry, TLBI mailbox, `pkg/hvf`) describe the earlier design on `macos-port/hvf-legacy`.
+- (Earlier design.) Phase 1 runs the Sentry on the host with a small EL1 stub in the guest (the maci0 fork's model). The in-guest Sentry (KVM model) is a Phase 3 spike whose measurements belong in Phase 0.
 - A fixed pool of vCPU-owning locked threads with a systrap-style spin-then-futex hand-off and task affinity. KVM's `machine.Get()` vCPU rebinding cannot be ported because HVF binds a vCPU to its creating thread.
 - `pagesize_16k` variant of `hostarch`/`ring0`/`pagetables` for Phase 1, including the vDSO linker-script `_params` offset. A 4 KiB guest view is a Phase 2 option gated on a measured compatibility need.
 - On-demand IPA registry (B), decided 2026-11-06 from the Phase 0 data (`memory-mapping-options.md`). HVF stage 2 does not follow host VA changes, so a KVM-style whole-VA mapping (A) is not possible. `MapFile` maps `memmap.File` ranges with `hv_vm_map`, and the owner of a host mapping calls `hv_vm_unmap` before it unmaps or reuses it. Decommit is `F_PUNCHHOLE` for an APFS memory file, and unmap, release, remap on fault otherwise.
@@ -239,26 +246,83 @@ An application could cause it in the `hvf` Sentry too. Fixed in the two
 `test/syscalls/macos/selfwrite.py` is the test. Processes in the state `E`
 or `U` from these tests stay in `ps` until the Mac starts again; they use
 no memory.
-Next: steps 8 and 11 of "Next steps" in that document.
+
+`macos-port/hvf` (2026-12-31, `db869e1f86`): the port is one commit on a
+`master` that is 1003 commits newer, and the Sentry in the VM is the only
+design. Upstream changes that the port took in: the page size of arm64 is
+a variable at run time (the `pagesize_16k` build setting is gone),
+`pinring` is gone, the vDSO is a `cc_binary` (macOS hosts use a genrule,
+`--//vdso:darwin_host`), and `netip` types in the network packages.
+`gvisor_hvf_host` builds with the clang of Xcode through a genrule,
+because the LLVM toolchain of upstream has no Hypervisor.framework.
+Tests on that commit:
+
+-   The 11 platform tests pass.
+-   The image tests of `COMPATIBILITY-MACOS.md` pass (`debian`, `busybox`
+    and `hello-world` were not run again).
+-   60 system call test binaries, built from the branch: 3150 passes, 91
+    skips, 1 failure of 3242 cases. The failure is
+    `EpollTest.WatchOpenRandomDevice`: `kqueue` does not take the
+    `/dev/random` of the host.
+-   Lifecycle commands, a terminal, a bind mount that the application
+    writes (also `mmap`, `fsync`, SQLite), a sandbox with three
+    containers, `--network=none`, and 300 starts with no failure.
+
+These tests found gaps in the host program, all fixed on the branch: a
+control message was dropped when it fits only without its padding, and a
+message with no data failed, so the Sentry got no files from the gofer and
+`mmap` of a bind mount file gave `ENODEV`; no `fsync`; `shutdown` of a Unix
+socket after the peer closed gave `ENOTCONN`, which stopped the sandbox on
+`runsc exec` of a short program; an access to a page of a host file mapping
+after the end of the file stopped the sandbox (now `SIGBUS` to the Sentry,
+or to the application through a synchronous external abort).
+
+Not done on `macos-port/hvf`: lint, the unit tests of upstream, a build for
+`linux_amd64`, adversarial review. The merge of `runsc/cmd/gofer*.go`,
+`runsc/container`, `runsc/sandbox` and `runsc/specutils` with upstream was
+done by subagents and compiles and passes the tests above, but nobody read
+it line by line. Known darwin gaps there: the gofer has no
+`sync-chroot-fd` and no `bootpprof`; the sandbox start has no panic-log
+file and no `--product-name`.
+
+Open observation: in 2 of 29 runs, `apk add` printed `ca-certificates
+trigger: script exited with error 127`, and the other steps passed. Both
+were before the fix of the control messages (0 of 16 after it). The cause
+is not known.
 
 On this Mac, the tools for these tests are scratch files of the session
-(`install.sh`, `img.sh`, `pgtar.sh`, `ptyrun.py` in
-`/Users/jing/.claude/jobs/129181d6/tmp`); they are not in a branch. The
-image root directories are in `/Users/jing/.claude/jobs/a7157799/tmp/img`
-and the system call test root in `/Users/jing/.claude/jobs/a7157799/tmp/sct`.
+(`img.sh`, `pgtar.sh`, `lc.sh`, `bind.sh`, `multi.sh`, `soak.sh`,
+`ptyrun.py` in `/Users/jing/.claude/jobs/129181d6/tmp`; the install of the
+build is `rt3/` there); they are not in a branch. The image root
+directories are in `/Users/jing/.claude/jobs/a7157799/tmp/img`, and the
+system call test root for the new base in
+`/Users/jing/.claude/jobs/129181d6/tmp/sct4/rootfs`. `make` in the Docker
+container moves the `bazel-*` links of the worktree to paths in the
+container; run a `bazelisk build` on the Mac again before you copy from
+`bazel-bin`. The disk of the Docker VM (59 GiB) was full on 2026-12-31;
+the bazel cache volume of the `gvisor-prototype` worktree was removed.
+Six processes in the state `E` or `U` from the tests of 2026-12-30 stay
+until the Mac starts again.
 
-Next steps:
+Next steps (all on `macos-port/hvf`):
 
--   Run more of the system call test binaries (254 in all), and the
-    `add_overlay` and gofer-root variants.
+1.  Make the host program safe: fuzz its system call layer with bad
+    arguments from the Sentry first; then decide about a rewrite in Go.
+    Limit its XNU system calls if a Seatbelt profile can do that.
+2.  Give memory of the VM back to macOS (the VM has 16 GiB and gives
+    nothing back before the sandbox stops).
+3.  `epoll` for file types that `kqueue` does not take.
+4.  Run more of the system call test binaries (254 in all).
+5.  Lint, the unit tests of upstream, and a line-by-line review of the
+    merged `runsc` files.
+6.  Split the branch into PRs for upstream review, with adversarial
+    review: the per-OS splits that do not change Linux behavior first.
+    Not started; the user wants PRs later.
+7.  A darwin containerd shim, if `docker`-like use is wanted.
 
--   Remove `hvfboot`, or make it a thin wrapper over `runsc do`; its
-    network proxy is now a copy of the one in `runsc/gofer/net`.
--   Split the prototype into PRs for upstream review: the per-OS splits that
-    do not change Linux behavior first.
--   A darwin containerd shim, if `docker`-like use is wanted: Docker on
-    macOS runs containerd in a Linux VM, so `docker --runtime` cannot use a
-    darwin `runsc`.
+Items for the user: report the macOS file write problem to Apple
+(reproducer: `tools/hvf-probe/filewrite-hang.c` on `macos-port/probe`),
+and start the Mac again to remove the six processes.
 
 Lazy FP state is not necessary: the EL1 stub saves and restores the FP
 state in the state page.

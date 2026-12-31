@@ -1181,6 +1181,28 @@ by the port.
 `runsc/gofer/net` on darwin has a copy of the `hvfboot net` proxy. One of
 the two is to go when `hvfboot` is removed or uses the netgofer.
 
+## The `macos-port/hvf` branch (2026-12-31)
+
+Since 2026-12-31 the implementation is on `macos-port/hvf`, on a newer
+`master`. The sections of this document describe the build history on
+`macos-port/prototype` (now also `macos-port/hvf-legacy`). The names
+changed: `el1` there is `hvf` here, and the earlier `hvf` platform, the
+IPA registry, `pkg/hvf`, `runsc/hvfboot` and the `pagesize_16k` variant
+are not in `macos-port/hvf`.
+
+Build and install (also in the `README.md` of the branch):
+
+```bash
+bazelisk build //runsc:runsc //runsc/cmd/netgofer:runsc-netgofer //runsc/hvfhost:gvisor_hvf_host
+bazelisk build --config=hvf //runsc/cmd/sentry:gvisor_sentry_hvf //pkg/sentry/platform/hvf:hvf_test
+```
+
+Install `runsc`, and in `gvisor-bin/` next to it `runsc-netgofer`,
+`gvisor_hvf_host`, and the Sentry with the name `gvisor_sentry`. Remove old
+files before the copy. The platform tests run as
+`gvisor_hvf_host <path of hvf_test> -test.v`. `RESUME.md` has the test
+results and the next steps.
+
 ## The `el1` platform
 
 `runsc --platform=el1` runs the Linux Sentry inside the VM (design C of
