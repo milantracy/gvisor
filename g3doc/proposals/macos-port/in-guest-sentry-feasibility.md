@@ -457,13 +457,13 @@ What the test does not show:
 -   The Sentry did not install its seccomp filter. It does that after the
     start command. In the guest the filter has no function: the control is
     the set of system calls that the host layer has.
--   `/proc/cpuinfo` and `/proc/self/auxv` are not there, so the Sentry logs
-    that it cannot read the CPU features.
+-   `/proc/cpuinfo` and `/proc/self/auxv` were not there (they are now), so
+    the Sentry logged that it could not read the CPU features.
 -   `clock_gettime` is a system call to the host (0.8 µs), because the
     program has no vDSO.
--   A shared mapping of a host file is not possible in the probe. The
-    gofer and the `flipcall` channels of `lisafs` need it. A page of the
-    host can be in the guest only at a 16 KiB border.
+-   At the time of this probe, the host layer had no shared mapping of a
+    host file, which the gofer and the `flipcall` channels of `lisafs`
+    need. It has one now: see "`runsc` with the Sentry inside the VM".
 
 ## The platform `el1`: an application under the Sentry
 
@@ -583,25 +583,114 @@ Results:
 No comparison run with design A was made for these containers on the same
 day, so this document gives none.
 
-What these tests do not show:
+These tests had no gofer, no network other than loopback, no terminal,
+one container, and no limit on the host layer. The next section removes
+these limits.
 
--   **The seccomp filter of the Sentry has no effect.** The host layer
-    returns 0 for `seccomp` and does not install the filter. In this
-    design the host layer is the limit of what a Sentry can do, and the
-    probe has no such limit of its own (no sandbox profile, no check of
-    paths). This is the largest security gap of the probe. It is work for
-    step 8.
--   **No gofer.** The root file system is a read-only image with an
-    overlay in memory. There are no bind mounts and no host files.
--   **No network** other than loopback.
--   **No terminal.** The standard files are pipes.
--   **One container**, and no `exec` into it. `run.py` sends three control
-    calls only.
--   **CPU features.** `/proc/self/auxv` and `/proc/cpuinfo` are not there
-    for the Sentry, so the application gets no `HWCAP` bits. An
-    application instruction that reads an ID register gets `SIGILL`.
--   `statx` is not implemented in the host layer (the Sentry falls back).
--   Guest RAM is not given back to the host.
+## `runsc` with the Sentry inside the VM
+
+`runsc --platform=el1` on the `macos-port/prototype` branch now runs
+containers in this design, end to end. The processes are those of
+`runsc` on macOS (`runsc`, the gofer, the network proxy
+`runsc-netgofer`), but the sandbox process is the host layer with the
+Linux Sentry in its VM.
+
+What is in the prototype branch:
+
+-   `pkg/sentry/platform/el1`: the platform, with the emulation of ID
+    register reads of the application (`MRS` at EL0 traps to EL1 with
+    exception class 0x18 on this Mac; the syndrome has the register).
+-   `//runsc/cmd/sentry:gvisor_sentry_el1`: the Sentry as a Linux binary
+    with the Go tag `gvisor_el1`, which selects `el1` as its only
+    platform. `systrap` cannot build on macOS (its stub needs a Linux C
+    compiler). Build with `--config=el1`
+    (`--platforms=@io_bazel_rules_go//go/toolchain:linux_arm64` and
+    4 KiB pages).
+-   `//runsc/el1host:gvisor_el1_host`: probe 13 as one C file, signed
+    with the hypervisor entitlement by the build.
+-   `runsc/sandbox/sandbox_darwin.go`: for `el1`, the sandbox command is
+    `gvisor_el1_host gvisor_sentry_el1 boot ...`.
+
+What the host layer got for this:
+
+-   **Host files as guest memory.** The earlier text of this document
+    said that a shared mapping of a host file is not possible, because
+    the host has 16 KiB pages and the guest has 4 KiB pages. That was
+    wrong. The host layer reserves host address space for the whole
+    guest-physical space (36 bits). The RAM is at address 0. Above it is
+    a window. For `mmap(MAP_SHARED, fd)` the host layer maps the file at
+    a 16 KiB boundary in the window, gives the range to
+    `hv_vm_map`, and the 4 KiB page table entries of the guest point
+    into it. The memory is that of the file. `flipcall` of the gofer and
+    the mappings of files that the gofer gives work with it. A futex on
+    such memory uses `os_sync_wait_on_address` with the shared flag,
+    which works across processes, as the darwin gofer does.
+-   `hv_vm_map` refuses a `MAP_SHARED` mapping that the host cannot
+    write (error `0xfae94001`). A `MAP_PRIVATE` read-only mapping of the
+    file is equal to it and is accepted.
+-   A terminal: the `ioctl` calls for the terminal settings, the window
+    size and the foreground process group, with the translation between
+    the Linux and the macOS layouts.
+-   CPU features: `AT_HWCAP` from the `hw.optional.arm.*` sysctls, and
+    `/proc/self/auxv` and `/proc/cpuinfo` for the Sentry.
+    `SCTLR_EL1` lets EL0 read `CTR_EL0` and use `DC ZVA` and the cache
+    instructions, as on Linux (Node.js needs `CTR_EL0`).
+-   `ppoll` on a kqueue (it must report the shutdown of a socket),
+    `PR_SET_PDEATHSIG` with a thread that watches the parent process,
+    `fallocate` on host files, the environment, one host call for vector
+    I/O on a socket (a datagram for each vector broke TCP through the
+    network proxy), and `RLIMIT_NOFILE` from the host.
+-   **Confinement.** When the Sentry makes its `seccomp` call, the host
+    layer applies a Seatbelt profile to itself: deny all, and allow only
+    `file-read-metadata` for the files that are open and for the
+    directories of the gofer. This is the profile of the `hvf` Sentry.
+    The host layer checks that an open of a file then fails.
+
+Results (2026-12-30, the tests of `COMPATIBILITY-MACOS.md` on the
+prototype branch):
+
+| Test | `el1` | `hvf`, same day |
+| --- | --- | --- |
+| `alpine`: `apk add curl jq git`, HTTPS | pass | pass |
+| `python`: `pip install numpy pandas requests`, and use of them | pass, 15 of 15 runs with the last host layer | not run |
+| `python`: HTTP server, 32 client threads | 876 to 2137 requests/s (6 runs) | 323 to 972 (4 runs) |
+| `node`: `npm install express`, server, workers, HTTPS | pass | pass |
+| `golang`: `go get`, `go build`, `go test strings` | pass, 6.2 s | pass, 6.4 s |
+| `nginx`: 200 requests | pass | not run |
+| `redis-benchmark`, 50000 requests | SET 48,600 to 68,900, GET 62,300 to 104,800 requests/s (5 runs) | SET 39,000 to 44,800, GET 44,900 to 55,600 (3 runs) |
+| `postgres`: `pgbench`, 4 clients, 10 s | 15,900 and 17,800 transactions/s | 7,800 (1 run) |
+| System call tests, 60 binaries, 3092 cases | 2992 pass, 99 skip, 1 fail | 2993 pass, 99 skip (2026-11-08) |
+
+The one failure is a test helper that was built for 16 KiB pages and
+prints a warning on 4 KiB pages. The numbers are from a few runs on a Mac
+that did other work at the same time: they show the direction only. Also
+tested: a shell on a terminal, and `create`, `start`, `state`, `exec`,
+`ps`, `kill`, `wait` and `delete`.
+
+Problems:
+
+-   **A process that cannot be stopped.** One time, a write of the
+    Sentry to the file of the root overlay did not return (the Sentry
+    watchdog reported the task in `pwritev2` for 4 minutes). The host
+    process then stayed in the exit state, and `SIGKILL` did not remove
+    it. The file was also mapped into the VM, and the buffer of the write
+    was guest memory. The cause in the macOS kernel is not confirmed (to
+    look at the kernel stacks needs root). After that the host layer was
+    changed: I/O on a regular host file goes through a buffer of the host
+    layer, and such I/O does not run at the same time as a change of the
+    file mappings of the VM. The same test then passed 15 of 15 times.
+    This is not a proof that the problem is gone.
+-   The host layer is C code that an attacker who controls the Sentry
+    can send any arguments to. It has no review and no fuzzing.
+-   The VM has 16 GiB of RAM for the Sentry and the application, and
+    gives no memory back before the sandbox stops.
+-   An access of the application to a mapped host file after its end
+    gave `SIGBUS` correctly in two tests (the file made shorter in the
+    container, and on the Mac). A fault of stage 2 that goes to the host
+    layer has no handler: the sandbox stops. No test reached it.
+-   Not tested with `el1`: more than one container in a sandbox,
+    checkpoint, bind mounts that the application writes, `--network=none`
+    after the last changes, and long runs.
 
 ## What is not tested
 
@@ -629,14 +718,18 @@ with a result that can be checked:
 6.  **Done: sockets, the control server and a container** (see
     "Containers under the Sentry at EL1"). Alpine, Python and redis
     images run from an EROFS root file system.
-7.  **The gofer and the network proxy**: host files (bind mounts, a root
-    file system that is a host directory), shared memory for `flipcall`
-    or a gofer connection with sockets only, and a network other than
-    loopback.
-8.  **Move the host layer from the C probe into `runsc`** on macOS, with
-    its own limits (sandbox profile, checks of paths), a terminal, more
-    than one container, and `exec`.
-9.  **CPU features for the application**: `HWCAP`, `/proc/cpuinfo`, and
-    the emulation of ID register reads.
+7.  **Done: the gofer and the network proxy.** Host files are guest
+    memory through a window of guest-physical addresses.
+8.  **Partly done: the host layer in `runsc`.** `runsc --platform=el1`
+    starts it, it is in the prototype branch
+    (`//runsc/el1host`), it confines itself, and a terminal, `exec` and
+    the lifecycle commands work. It is still C. To write it in Go as a
+    part of `runsc`, and to review it, is open.
+9.  **Done: CPU features for the application.**
+10. **Find the cause of the process that could not be stopped**, or show
+    with long runs that it does not occur again. Until then `el1` must
+    not be the default platform.
+11. Give memory back to the host, more than one container, the system
+    call tests built for 4 KiB pages, and the other test binaries.
 
 Steps 1 to 4 are in the probe (C host). Step 5 is new code in the Sentry.

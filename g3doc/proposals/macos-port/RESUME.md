@@ -48,7 +48,7 @@ All branches are on the `milantracy` remote and start from `master`.
 |---|---|
 | `macos-port/research` | This directory: the feasibility study, notes, decisions, Phase 0 results, and status. |
 | `macos-port/probe` | `tools/hvf-probe/`: the Phase 0 C probes and the KVM counterpart of probe 1. `tools/hvf-probe/README.md` tells how to run them. |
-| `macos-port/prototype` | The implementation: darwin ports of the Linux-only packages, `pkg/hvf`, the `pagesize_16k` variant, the IPA registry, the `hvf` platform, and `runsc/hvfboot`. It is to be split into upstream PRs. |
+| `macos-port/prototype` | The implementation: darwin ports of the Linux-only packages, `pkg/hvf`, the `pagesize_16k` variant, the IPA registry, the `hvf` platform, `runsc/hvfboot`, and the `el1` platform with its host layer (`runsc/el1host`). It is to be split into upstream PRs. |
 
 `macos-port/darwin-shims` has all three in one history, and
 `macos-port/phase0-probe` and `macos-port/darwin-build` are earlier snapshots.
@@ -211,8 +211,35 @@ makes the root image): a Go program, `alpine:3.20`, `python:3.13-slim`
 `redis:alpine` with `redis-benchmark` on loopback. The root file system is
 an EROFS image with an overlay in memory; there is no gofer, no network
 other than loopback, and the seccomp filter of the Sentry has no effect on
-the host layer. Next: the gofer and host files (step 7 of "Next steps" in
-`in-guest-sentry-feasibility.md`), then the host layer in `runsc` (step 8).
+the host layer.
+
+`runsc --platform=el1` (2026-12-30, prototype branch `26b46a8a67`): `runsc`
+on macOS now runs containers with the Sentry inside the VM, end to end:
+the darwin gofer (host files are guest memory through a window of
+guest-physical addresses), the network proxy, a terminal, `exec` and the
+lifecycle commands. The parts are `pkg/sentry/platform/el1`,
+`//runsc/cmd/sentry:gvisor_sentry_el1` (a Linux binary, build with
+`--config=el1`) and `//runsc/el1host:gvisor_el1_host` (probe 13 as one C
+file; new work on it goes to the prototype branch, not to the probe). The
+host layer confines itself with the Seatbelt profile of the `hvf` Sentry.
+The eight images of `COMPATIBILITY-MACOS.md` pass, and the 60 system call
+test binaries give 2992 passes and 1 failure (a test helper built for
+16 KiB pages). In a few runs `el1` was faster than `hvf`: `pgbench` about
+2 times (one `hvf` run), and the medians of `redis-benchmark` about 1.3
+times. `hvf` is still the
+default platform. One open problem blocks a change of the default: one
+time the host layer stopped in the macOS kernel in a file write and the
+process could not be removed, also not with `SIGKILL` (see "Problems" in
+"`runsc` with the Sentry inside the VM" of
+`in-guest-sentry-feasibility.md`). A change of the host layer followed and
+the test passed 15 of 15 times after it, but the cause is not confirmed.
+Next: steps 8, 10 and 11 of "Next steps" in that document.
+
+On this Mac, the tools for these tests are scratch files of the session
+(`install.sh`, `img.sh`, `pgtar.sh`, `ptyrun.py` in
+`/Users/jing/.claude/jobs/129181d6/tmp`); they are not in a branch. The
+image root directories are in `/Users/jing/.claude/jobs/a7157799/tmp/img`
+and the system call test root in `/Users/jing/.claude/jobs/a7157799/tmp/sct`.
 
 Next steps:
 

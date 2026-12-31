@@ -1181,6 +1181,37 @@ by the port.
 `runsc/gofer/net` on darwin has a copy of the `hvfboot net` proxy. One of
 the two is to go when `hvfboot` is removed or uses the netgofer.
 
+## The `el1` platform
+
+`runsc --platform=el1` runs the Linux Sentry inside the VM (design C of
+`in-guest-sentry-feasibility.md`). Build facts:
+
+-   The Sentry is `//runsc/cmd/sentry:gvisor_sentry_el1`, a `go_binary`
+    with `gotags = ["gvisor_el1"]`. `pkg/sentry/platform/platforms/BUILD`
+    has a `config_setting` on `@io_bazel_rules_go//go/config:tags` that
+    selects `el1` as the only platform for that tag. Without it the Linux
+    build needs `systrap`, whose stub needs `aarch64-linux-gnu-gcc`.
+-   `--config=el1` in `.bazelrc` sets the Linux arm64 Go platform and
+    `--//tools/bazeldefs:page_size=4k`. Without it, `build:macos` gives
+    the 16 KiB variant, which is wrong for a Sentry in a guest with
+    4 KiB pages.
+-   The host layer is `//runsc/el1host:gvisor_el1_host`: a `cc_binary`,
+    signed by `hvf_signed_binary`. The C toolchain of Bazel has macOS
+    10.11 as the deployment target, and `-mmacosx-version-min` in `copts`
+    is refused, so the target has `-Wno-unguarded-availability-new`. The
+    program needs macOS 14.4 (`os_sync_wait_on_address`). `fastbuild`
+    has no optimization, so the target has `-O2`.
+-   A copy of a new signed binary over an old one (`cp -f`) makes macOS
+    stop the program at its start (`SIGKILL`, exit status 137): the
+    kernel has the old signature for that file. Remove the old file
+    first.
+-   The platform tests build with
+    `bazelisk build --config=el1 //pkg/sentry/platform/el1:el1_test` and
+    run as `gvisor_el1_host path/to/el1_test`. `bazel test` cannot run
+    them: the test is a Linux binary.
+-   `runsc` and the Sentry speak a control protocol that changes between
+    commits. Build both from the same tree.
+
 ## vDSO
 
 The vDSO is a `-nostdlib` Linux ELF, built for both arm64 and amd64 by a
