@@ -21,9 +21,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/coverage"
 	"gvisor.dev/gvisor/pkg/log"
@@ -252,6 +254,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		donations.DonateAndClose("device-fd", deviceFile.ReleaseToFile("device file"))
 	}
 
+	if conf.Platform == el1Platform {
+		// The host layer allows fstat of the files that the gofer gives
+		// to the Sentry from these directories.
+		cmd.Env = append(cmd.Env, "EL1_GOFER_DIRS="+strings.Join(goferDirs(args.Spec), "\n"))
+	}
 	if trace := os.Getenv("EL1_TRACE"); trace != "" && conf.Platform == el1Platform && conf.Debug {
 		// The host layer writes the system calls of the Sentry to this
 		// file.
@@ -358,4 +365,29 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 	log.Infof("Sandbox started, PID: %d", cmd.Process.Pid)
 	return nil
+}
+
+// goferDirs returns the real paths of the host directories that the gofer
+// can serve for the root container: the root filesystem and the bind mounts.
+func goferDirs(spec *specs.Spec) []string {
+	var dirs []string
+	if spec.Root != nil {
+		dirs = append(dirs, spec.Root.Path)
+	}
+	for _, m := range spec.Mounts {
+		if specutils.IsGoferMount(m) {
+			dirs = append(dirs, m.Source)
+		}
+	}
+	var real []string
+	for _, d := range dirs {
+		// Seatbelt matches real paths.
+		r, err := filepath.EvalSymlinks(d)
+		if err != nil {
+			log.Warningf("Cannot resolve gofer directory %q: %v", d, err)
+			continue
+		}
+		real = append(real, r)
+	}
+	return real
 }
