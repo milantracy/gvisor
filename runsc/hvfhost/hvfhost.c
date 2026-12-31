@@ -3020,6 +3020,32 @@ static void* thread_main(void* arg) {
     uint64_t esr = ex->exception.syndrome;
     uint64_t esr1 = sysreg(vcpu, HV_SYS_REG_ESR_EL1);
     uint64_t ec = ESR_EC(esr1);
+    // A stage-2 fault in the window: the program used a page of a mapping
+    // of a host file that the file does not have, because the page is
+    // after the end of the file. Linux gives SIGBUS.
+    if (ex->reason == HV_EXIT_REASON_EXCEPTION && (ESR_EC(esr) == 0x24 || ESR_EC(esr) == 0x20) &&
+        ex->exception.physical_address >= RAM_SIZE && ex->exception.physical_address < window_end) {
+      uint64_t pc = reg(vcpu, HV_REG_PC), cpsr = reg(vcpu, HV_REG_CPSR);
+      if ((cpsr & 0xf) == 5) {
+        // From EL1: the signal goes to the handler of the program.
+        const int bus_adrerr = 2;
+        deliver(t, L_SIGBUS, bus_adrerr, ex->exception.virtual_address, pc, cpsr, true);
+        continue;
+      }
+      if ((cpsr & 0xf) == 0) {
+        // From EL0: the program gets a synchronous external abort from a
+        // lower exception level, as from a processor that cannot read
+        // the memory.
+        const uint64_t il = 1ULL << 25, wnr = 1ULL << 6, external_abort = 0x10;
+        CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, pc));
+        CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, cpsr));
+        CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, ex->exception.virtual_address));
+        CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ESR_EL1, (ESR_EC(esr) << 26) | il | (esr & wnr) | external_abort));
+        CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, sysreg(vcpu, HV_SYS_REG_VBAR_EL1) + 0x400));
+        CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3c5));
+        continue;
+      }
+    }
     // Vector 4: a synchronous exception from EL1 with SP_EL1.
     if (ex->reason != HV_EXIT_REASON_EXCEPTION || ESR_EC(esr) != EC_HVC64 || (esr & 0xffff) != 0x104) {
       fprintf(stderr,

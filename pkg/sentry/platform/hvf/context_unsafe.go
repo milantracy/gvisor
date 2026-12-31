@@ -51,6 +51,13 @@ const (
 	// esrWnR is set in ESR_EL1 if a data abort is from a write.
 	esrWnR = 1 << 6
 
+	// esrFaultStatus is the fault status code of an abort in ESR_EL1.
+	esrFaultStatus = 0x3f
+	// faultExternalAbort is the fault status code of a synchronous
+	// external abort. The host layer gives it for a page of a host file
+	// mapping that is after the end of the file.
+	faultExternalAbort = 0x10
+
 	// The fields of ESR_EL1 for ecSysReg (a trapped MSR, MRS or system
 	// instruction).
 	issSysRegRead     = 1 << 0
@@ -64,6 +71,7 @@ const (
 	// The si_code values of SIGSEGV.
 	segvMapErr = 1
 	segvAccErr = 2
+	busAdrErr  = 2
 )
 
 // context implements platform.Context.
@@ -138,6 +146,14 @@ func (c *context) sync(st *state, ac *arch.Context64) (*linux.SignalInfo, hostar
 			Read:    true,
 			Write:   ec == ecDataAbort && st.esr&esrWnR != 0,
 			Execute: ec == ecInsnAbort,
+		}
+		if st.esr&esrFaultStatus == faultExternalAbort {
+			// The host layer cannot give the page: it is after the
+			// end of a host file. The page tables are correct, so
+			// this is not a fault for the memory manager.
+			c.info = linux.SignalInfo{Signo: int32(linux.SIGBUS), Code: busAdrErr}
+			c.info.SetAddr(st.far)
+			return &c.info, hostarch.NoAccess, platform.ErrContextSignal
 		}
 		c.info = linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: segvMapErr}
 		// Fault status 0b0001xx is a translation fault. The others are
