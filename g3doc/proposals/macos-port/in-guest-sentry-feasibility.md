@@ -530,9 +530,8 @@ the registers. The cost is not divided by measurement.
 
 Limits of the platform:
 
--   It has run with its tests only. The Sentry starts with it, but no
-    container has run, because the control server and the gofer are not
-    there (steps 6 and 7).
+-   Containers run on it (see the next section), but with one root file
+    system type only and with no gofer.
 -   A signal for a thread that is in the short code between `Switch` and
     the application waits for the next exit of that thread.
 -   There are 254 ASIDs. More address spaces share one ASID and flush at
@@ -541,6 +540,68 @@ Limits of the platform:
 -   The guest-physical address of a page must not change while an
     application has it. This is true for a memory file of the host layer.
     It is not examined for other files.
+
+## Containers under the Sentry at EL1
+
+A container now runs in this design. The Sentry is the binary that
+upstream builds for Linux (`GOOS=linux`), with the platform `el1`. It runs
+at EL1 on the host layer of probe 13. The application runs at EL0 of the
+same VM.
+
+What was added:
+
+-   **Host layer** (`el1linux.c`): unix sockets (`socket`, `socketpair`,
+    `bind`, `listen`, `accept4`, `connect`, `sendmsg` and `recvmsg` with
+    file descriptors, `getsockopt`), `epoll` on a host kqueue, `eventfd`
+    on a host pipe, `ppoll`, vector I/O at an offset, `fstatfs`, `mseal`
+    (a sealed area cannot change), and the program headers in the
+    auxiliary vector (the Sentry seals its code before it starts the
+    application).
+-   **Platform**: the application can read the counters
+    (`CNTKCTL_EL1`). The vDSO of the Sentry reads the virtual counter for
+    `clock_gettime`.
+-   **`el1linux/run.py`** does the work of `runsc run` for one container.
+    It starts the Sentry with the OCI spec, the control socket, the root
+    file system and pipes for the standard files. Then it speaks the
+    control protocol of the Sentry: `SetNetworkArgs` (loopback interface),
+    `StartRoot` and `Wait`.
+-   **`el1linux/mkerofs.py`** makes an EROFS image from a directory or
+    from a `docker export` tar file. The Sentry mounts the image as the
+    root file system, with an overlay in memory
+    (`--gofer-mount-confs=erofs:memory`). Thus no gofer is necessary for
+    these tests.
+
+Results:
+
+| Container | Result |
+| --- | --- |
+| Go test program (`make run-el1linux-container`) | files, the overlay, 8 goroutines, exit status; `getppid` costs 232 to 244 ns |
+| `alpine:3.20`, shell commands | pipes, `fork` and `exec`, programs with dynamic linking, `/proc`; exit status 3 and death by `SIGKILL` come back correctly |
+| `python:3.13-slim`, a test with `hashlib`, `sqlite3`, 8 threads and a subprocess | 20 of 20 runs correct; one run takes 0.4 s in total, with the start of the VM and of the Sentry; `os.getppid` costs 232 to 284 ns; 64 MiB of guest RAM |
+| `redis:alpine`, server and `redis-benchmark` in one container (loopback of netstack, 10 connections) | `SET` 62,000 and `GET` 72,000 requests each second |
+
+No comparison run with design A was made for these containers on the same
+day, so this document gives none.
+
+What these tests do not show:
+
+-   **The seccomp filter of the Sentry has no effect.** The host layer
+    returns 0 for `seccomp` and does not install the filter. In this
+    design the host layer is the limit of what a Sentry can do, and the
+    probe has no such limit of its own (no sandbox profile, no check of
+    paths). This is the largest security gap of the probe. It is work for
+    step 8.
+-   **No gofer.** The root file system is a read-only image with an
+    overlay in memory. There are no bind mounts and no host files.
+-   **No network** other than loopback.
+-   **No terminal.** The standard files are pipes.
+-   **One container**, and no `exec` into it. `run.py` sends three control
+    calls only.
+-   **CPU features.** `/proc/self/auxv` and `/proc/cpuinfo` are not there
+    for the Sentry, so the application gets no `HWCAP` bits. An
+    application instruction that reads an ID register gets `SIGILL`.
+-   `statx` is not implemented in the host layer (the Sentry falls back).
+-   Guest RAM is not given back to the host.
 
 ## What is not tested
 
@@ -565,11 +626,17 @@ with a result that can be checked:
     38 different system calls.
 5.  **Done: a platform for the guest** (`el1`, see above). One system
     call of the application costs about 150 ns.
-6.  **Sockets and the control server**: `accept4`, `recvmsg` and `sendmsg`
-    with file descriptors, and an `epoll` that waits for host files. Then
-    the start command from `runsc` on macOS.
-7.  **The gofer and the network proxy**: shared memory for `flipcall`, and
-    mappings of host files.
-8.  **Move the host layer from the C probe into `runsc`** on macOS.
+6.  **Done: sockets, the control server and a container** (see
+    "Containers under the Sentry at EL1"). Alpine, Python and redis
+    images run from an EROFS root file system.
+7.  **The gofer and the network proxy**: host files (bind mounts, a root
+    file system that is a host directory), shared memory for `flipcall`
+    or a gofer connection with sockets only, and a network other than
+    loopback.
+8.  **Move the host layer from the C probe into `runsc`** on macOS, with
+    its own limits (sandbox profile, checks of paths), a terminal, more
+    than one container, and `exec`.
+9.  **CPU features for the application**: `HWCAP`, `/proc/cpuinfo`, and
+    the emulation of ID register reads.
 
 Steps 1 to 4 are in the probe (C host). Step 5 is new code in the Sentry.

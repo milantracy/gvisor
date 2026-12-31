@@ -204,9 +204,15 @@ application at EL0 with `ERET`, with no exit of the VM. Its tests pass
 (registers, faults, isolation, address spaces, `MapFile` of a
 `pgalloc.MemoryFile`, interrupts, garbage collection, 8 threads), and one
 system call of the application costs about 150 ns (930 ns in the `hvf`
-platform). No container has run yet. Next: sockets for the control server
-and the start command (step 6 of "Next steps" in
-`in-guest-sentry-feasibility.md`), then the gofer (step 7).
+platform). Containers run in this design (`make run-el1linux-container`;
+`el1linux/run.py` does the work of `runsc run`, `el1linux/mkerofs.py`
+makes the root image): a Go program, `alpine:3.20`, `python:3.13-slim`
+(20 of 20 runs, 0.4 s each with VM start, `os.getppid` about 250 ns) and
+`redis:alpine` with `redis-benchmark` on loopback. The root file system is
+an EROFS image with an overlay in memory; there is no gofer, no network
+other than loopback, and the seccomp filter of the Sentry has no effect on
+the host layer. Next: the gofer and host files (step 7 of "Next steps" in
+`in-guest-sentry-feasibility.md`), then the host layer in `runsc` (step 8).
 
 Next steps:
 
