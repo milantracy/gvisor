@@ -227,13 +227,19 @@ test binaries give 2992 passes and 1 failure (a test helper built for
 16 KiB pages). In a few runs `el1` was faster than `hvf`: `pgbench` about
 2 times (one `hvf` run), and the medians of `redis-benchmark` about 1.3
 times. `hvf` is still the
-default platform. One open problem blocks a change of the default: one
-time the host layer stopped in the macOS kernel in a file write and the
-process could not be removed, also not with `SIGKILL` (see "Problems" in
-"`runsc` with the Sentry inside the VM" of
-`in-guest-sentry-feasibility.md`). A change of the host layer followed and
-the test passed 15 of 15 times after it, but the cause is not confirmed.
-Next: steps 8, 10 and 11 of "Next steps" in that document.
+default platform. One time the host layer stopped in a file write and
+its process could not be removed, also not with `SIGKILL`. The cause is a
+problem of macOS 26.6.2, with no relation to the VM: `pwrite` to a file
+from a shared mapping of the same file does not return if one 16 KiB page
+is in the source and in the range that the write changes (probe 14,
+`tools/hvf-probe/filewrite-hang.c`; `samepage` mode leaves such a process).
+An application could cause it in the `hvf` Sentry too. Fixed in the two
+(prototype `2738765526`): host file I/O goes through a buffer
+(`pkg/sentry/hostfd` on darwin, `regular_io` in `runsc/el1host`);
+`test/syscalls/macos/selfwrite.py` is the test. Processes in the state `E`
+or `U` from these tests stay in `ps` until the Mac starts again; they use
+no memory.
+Next: steps 8 and 11 of "Next steps" in that document.
 
 On this Mac, the tools for these tests are scratch files of the session
 (`install.sh`, `img.sh`, `pgtar.sh`, `ptyrun.py` in

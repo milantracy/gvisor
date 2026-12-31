@@ -669,17 +669,26 @@ tested: a shell on a terminal, and `create`, `start`, `state`, `exec`,
 
 Problems:
 
--   **A process that cannot be stopped.** One time, a write of the
-    Sentry to the file of the root overlay did not return (the Sentry
-    watchdog reported the task in `pwritev2` for 4 minutes). The host
-    process then stayed in the exit state, and `SIGKILL` did not remove
-    it. The file was also mapped into the VM, and the buffer of the write
-    was guest memory. The cause in the macOS kernel is not confirmed (to
-    look at the kernel stacks needs root). After that the host layer was
-    changed: I/O on a regular host file goes through a buffer of the host
-    layer, and such I/O does not run at the same time as a change of the
-    file mappings of the VM. The same test then passed 15 of 15 times.
-    This is not a proof that the problem is gone.
+-   **A process that cannot be stopped: a problem of macOS, now
+    avoided.** One time, a write of the Sentry to the file of the root
+    overlay did not return, and the host process then stayed in the exit
+    state: `SIGKILL` did not remove it. The cause is in macOS 26.6.2 and
+    needs no VM: `pwrite` to a file from a `MAP_SHARED` mapping of the
+    same file does not return if one 16 KiB page is in the source and in
+    the range that the write changes. `tools/hvf-probe/filewrite-hang.c`
+    (probe 14) shows it with one call. A source 64 KiB away, or in
+    another part of the file, is no problem (300,000 writes each). In the
+    Sentry, the source of a write to a `tmpfs` file can be application
+    memory that is a mapping of a `tmpfs` file, and all `tmpfs` files of
+    the root overlay are in one host file. With 4 KiB pages in the guest,
+    two files can also have parts of one 16 KiB host page. The `hvf`
+    Sentry had the same problem: the same application program stopped
+    it. Fix, in the two designs: host file reads and writes go through a
+    buffer of the Sentry (`pkg/sentry/hostfd` on darwin) or of the host
+    layer, so a file mapping is never the buffer of a host read or write.
+    `test/syscalls/macos/selfwrite.py` makes the writes that stopped the
+    two; the two pass it now. The process that stays uses no memory and
+    no CPU, but only a start of the Mac removes it.
 -   The host layer is C code that an attacker who controls the Sentry
     can send any arguments to. It has no review and no fuzzing.
 -   The VM has 16 GiB of RAM for the Sentry and the application, and
@@ -726,9 +735,10 @@ with a result that can be checked:
     the lifecycle commands work. It is still C. To write it in Go as a
     part of `runsc`, and to review it, is open.
 9.  **Done: CPU features for the application.**
-10. **Find the cause of the process that could not be stopped**, or show
-    with long runs that it does not occur again. Until then `el1` must
-    not be the default platform.
+10. **Done: the cause of the process that could not be stopped** (a
+    macOS problem with a file write from a mapping of the same file; see
+    "Problems" above). `el1` has had far less use than `hvf`, so `hvf` is
+    still the default platform.
 11. Give memory back to the host, more than one container, the system
     call tests built for 4 KiB pages, and the other test binaries.
 
