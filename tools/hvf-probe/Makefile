@@ -12,7 +12,7 @@ CFLAGS  ?= -O2 -g -Wall -Wextra -Werror -std=c11
 CFLAGS  += -arch arm64
 LDFLAGS += -arch arm64 -framework Hypervisor
 
-PROBES  := vcpu_run vcpu_lifecycle vcpu_cancel vcpu_signal vm_map mem_release tlb_bounce handoff fp_trap sanity inguest
+PROBES  := vcpu_run vcpu_lifecycle vcpu_cancel vcpu_signal vm_map mem_release tlb_bounce handoff fp_trap sanity inguest el1go
 OUT     := out
 COMMON  := $(OUT)/probe.o $(OUT)/vectors.o $(OUT)/guest_loops.o
 
@@ -47,3 +47,10 @@ clean:
 
 .PHONY: all run clean
 .PRECIOUS: $(OUT)/%.o
+
+# The test program of el1go: a static linux/arm64 Go program.
+$(OUT)/el1go-guest: el1go/guest/main.go | $(OUT)
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o $@ ./el1go/guest
+
+run-el1go: $(OUT)/el1go $(OUT)/el1go-guest
+	./$(OUT)/el1go $(OUT)/el1go-guest
