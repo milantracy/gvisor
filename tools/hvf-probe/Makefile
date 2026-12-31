@@ -37,6 +37,10 @@ $(OUT)/%: $(OUT)/%.o $(COMMON) hvf.entitlements
 	$(CC) $(LDFLAGS) -o $@ $(filter %.o,$^)
 	codesign -f -s - --entitlements hvf.entitlements $@
 
+# filewrite-hang has no VM. Only the modes that return run here: the mode
+# "samepage" leaves a process that cannot be removed.
+MODES_filewrite-hang := near disjoint
+
 run-%: $(OUT)/%
 	@for m in $(or $(MODES_$*),""); do echo "+ ./$< $$m"; ./$< $$m || exit 1; done
 
