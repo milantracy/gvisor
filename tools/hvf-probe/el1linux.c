@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <os/os_sync_wait_on_address.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -119,7 +120,7 @@ enum {
 static _Atomic uint64_t sys_count[MAX_SYSNO];
 static _Atomic uint64_t sys_unknown[MAX_SYSNO];
 static _Atomic uint64_t threads_made = 1;
-static _Atomic uint64_t exits_total, demand_faults, flushes, irqs_injected;
+static _Atomic uint64_t exits_total, demand_faults, flushes, irqs_injected, unknown_total;
 
 // Linux errno values.
 #define L_EPERM 1
@@ -256,6 +257,101 @@ static void page_free(uint64_t ipa) {
   pool_used--;
 }
 
+// ---- Host files in the guest-physical address space.
+//
+// A shared mapping of a host file must be the memory of the file, not a
+// copy: another process of the host can have the same memory (the gofer
+// and its flipcall channels, a file that the gofer gave). The host maps
+// the file into the window of guest-physical addresses above the RAM, and
+// the page tables of the guest point into the window. The host page has
+// 16 KiB and the guest page has 4 KiB, so the host maps the range of the
+// file that is aligned for the host, and a guest page is one quarter of a
+// host page. The host address of the guest-physical address x is ram + x
+// in the window also.
+#define HOST_PAGE 0x4000ULL
+struct hostmap {
+  uint64_t ipa, span;
+  int refs;  // Areas of the program that use the mapping.
+};
+static uint64_t window_next = RAM_SIZE, window_end;
+static struct { uint64_t ipa, span; } window_free[256];
+static int window_nfree;
+static struct hostmap* hm_dead[256];  // No area left; a TLB can still have a page.
+static int hm_ndead;
+
+static uint64_t window_alloc(uint64_t span) {
+  for (int i = 0; i < window_nfree; i++) {
+    if (window_free[i].span >= span) {
+      uint64_t ipa = window_free[i].ipa;
+      window_free[i].ipa += span;
+      window_free[i].span -= span;
+      if (window_free[i].span == 0) window_free[i] = window_free[--window_nfree];
+      return ipa;
+    }
+  }
+  if (window_next + span > window_end) return 0;
+  uint64_t ipa = window_next;
+  window_next += span;
+  return ipa;
+}
+
+static void window_release(uint64_t ipa, uint64_t span) {
+  if (mmap(ram + ipa, span, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) die("cannot release a window range");
+  if (ipa + span == window_next) {
+    window_next = ipa;
+  } else if (window_nfree < 256) {
+    window_free[window_nfree].ipa = ipa;
+    window_free[window_nfree].span = span;
+    window_nfree++;
+  }  // Else the range is lost.
+}
+
+// Maps [off, off+len) of the host file. *delta is the offset of off in the
+// mapping. The caller has mm_mu.
+static struct hostmap* hostmap_new(int host, uint64_t off, uint64_t len, bool writable, uint64_t* delta, int* err) {
+  uint64_t fo = off & ~(HOST_PAGE - 1);
+  uint64_t span = (off - fo + len + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
+  uint64_t ipa = window_alloc(span);
+  if (ipa == 0) {
+    *err = ENOMEM;
+    return NULL;
+  }
+  // Hypervisor.framework does not take a shared mapping that the host
+  // cannot write. A private mapping with no write access is equal to it:
+  // no copy of a page is made.
+  int kind = writable ? MAP_SHARED : MAP_PRIVATE;
+  if (mmap(ram + ipa, span, PROT_READ | (writable ? PROT_WRITE : 0), kind | MAP_FIXED, host, (off_t)fo) == MAP_FAILED) {
+    *err = errno;
+    window_release(ipa, span);
+    return NULL;
+  }
+  CHECK(hv_vm_map(ram + ipa, ipa, span, HV_MEMORY_READ | HV_MEMORY_EXEC | (writable ? HV_MEMORY_WRITE : 0)));
+  struct hostmap* hm = calloc(1, sizeof(*hm));
+  hm->ipa = ipa;
+  hm->span = span;
+  hm->refs = 1;
+  *delta = off - fo;
+  return hm;
+}
+
+static void hostmap_unref(struct hostmap* hm) {
+  if (--hm->refs > 0) return;
+  if (hm_ndead == 256) die("too many host file mappings to release");
+  hm_dead[hm_ndead++] = hm;
+}
+
+// Releases the mappings that no area uses. No TLB has their pages.
+static void hostmap_reap(void) {
+  for (int i = 0; i < hm_ndead; i++) {
+    CHECK(hv_vm_unmap(hm_dead[i]->ipa, hm_dead[i]->span));
+    window_release(hm_dead[i]->ipa, hm_dead[i]->span);
+    free(hm_dead[i]);
+  }
+  hm_ndead = 0;
+}
+
+static bool in_window(const uint8_t* p) { return p >= ram + RAM_SIZE && p < ram + window_end; }
+
 // Pages that have no page table entry now, but that a TLB can still have.
 static uint64_t* freeq;
 static size_t freeq_n, freeq_cap;
@@ -357,8 +453,9 @@ static void pte_range(uint64_t start, uint64_t end, pte_fn fn, void* arg) {
 struct vma {
   uint64_t start, end;
   int prot;
-  struct memfile* file;  // NULL: private memory.
-  uint64_t off;
+  struct memfile* file;  // NULL: private memory, or a host file.
+  struct hostmap* hm;    // The mapping of a host file, or NULL.
+  uint64_t off;          // The offset in file or in hm.
   bool sealed;  // mseal: the area cannot change or go away.
 };
 static struct vma* vmas;
@@ -392,7 +489,8 @@ static void vma_split(uint64_t addr) {
   if (i < nvma && vmas[i].start < addr) {
     struct vma hi = vmas[i];
     hi.start = addr;
-    if (hi.file) hi.off += addr - vmas[i].start;
+    if (hi.file || hi.hm) hi.off += addr - vmas[i].start;
+    if (hi.hm) hi.hm->refs++;
     vmas[i].end = addr;
     vma_insert(i + 1, hi);
   }
@@ -432,9 +530,10 @@ static bool unmap_range(uint64_t start, uint64_t end) {
   int i = vma_lower(start);
   int j = i;
   while (j < nvma && vmas[j].start < end) {
-    struct clear_arg a = {.private = vmas[j].file == NULL};
+    struct clear_arg a = {.private = vmas[j].file == NULL && vmas[j].hm == NULL};
     pte_range(vmas[j].start, vmas[j].end, pte_clear, &a);
     any |= a.any;
+    if (vmas[j].hm) hostmap_unref(vmas[j].hm);
     j++;
   }
   memmove(&vmas[i], &vmas[j], (size_t)(nvma - j) * sizeof(*vmas));
@@ -454,7 +553,8 @@ static void guest_flush(struct gthread* t) {
           (t->ex->exception.syndrome & 0xffff) == HVC_FLUSHED) {
         break;
       }
-      if (t->ex->reason != HV_EXIT_REASON_CANCELED && t->ex->reason != HV_EXIT_REASON_VTIMER_ACTIVATED) {
+      if (t->ex->reason != HV_EXIT_REASON_CANCELED && t->ex->reason != HV_EXIT_REASON_VTIMER_ACTIVATED &&
+          t->ex->reason != HV_EXIT_REASON_UNKNOWN) {
         die("unexpected exit in the flush code");
       }
     }
@@ -463,6 +563,7 @@ static void guest_flush(struct gthread* t) {
   }
   for (size_t i = 0; i < freeq_n; i++) page_free(freeq[i]);
   freeq_n = 0;
+  hostmap_reap();
 }
 
 #define SEGV_MAPERR 1
@@ -484,8 +585,10 @@ static int handle_fault(uint64_t va, bool write, bool exec, bool* stale) {
     uint64_t* pte = pte_get(va, true);
     if ((*pte & 1) && stale) *stale = true;
     if (*pte == 0) {
-      uint64_t page = v->file ? memfile_page(v->file, (v->off + (va & ~(PAGE - 1)) - v->start) / PAGE, true)
-                              : page_alloc();
+      uint64_t in_area = (va & ~(PAGE - 1)) - v->start;
+      uint64_t page = v->hm     ? v->hm->ipa + v->off + in_area
+                      : v->file ? memfile_page(v->file, (v->off + in_area) / PAGE, true)
+                                : page_alloc();
       *pte = page | pte_attrs(v->prot);
       atomic_fetch_add(&demand_faults, 1);
     } else if (!(*pte & 1)) {
@@ -548,7 +651,7 @@ static bool str_in(uint64_t va, char* dst, size_t max) {
   return false;
 }
 
-#define MAX_IOV 64
+#define MAX_IOV 256
 
 // Makes host I/O vectors for [va, va+n). Returns the count, or -1. *got is
 // the number of bytes that the vectors have.
@@ -569,6 +672,24 @@ static int uiov(uint64_t va, size_t n, bool write, struct iovec* iov, size_t* go
       cnt++;
     }
     va += chunk, n -= chunk, *got += chunk;
+  }
+  return cnt;
+}
+
+// Makes host I/O vectors for the n I/O vectors of the program at va.
+// Returns the count, or -1.
+static int uiovs(uint64_t va, uint64_t n, bool write, struct iovec* iov) {
+  int cnt = 0;
+  for (uint64_t i = 0; i < n && cnt < MAX_IOV; i++) {
+    uint64_t v[2];
+    size_t got;
+    struct iovec part[MAX_IOV];
+    if (!copy_in(va + i * 16, v, 16)) return -1;
+    if (v[1] == 0) continue;
+    int k = uiov(v[0], v[1], write, part, &got);
+    if (k < 0) return cnt > 0 ? cnt : -1;
+    for (int j = 0; j < k && cnt < MAX_IOV; j++) iov[cnt++] = part[j];
+    if (got < v[1]) break;
   }
   return cnt;
 }
@@ -616,14 +737,17 @@ static int64_t do_mmap(struct gthread* t, uint64_t addr, uint64_t len, int prot,
   len = round_up(len);
   struct memfile* file = NULL;
   int host = -1;
+  bool shared_host = false, writable = false;
   if (!(flags & L_MAP_ANONYMOUS)) {
     if (off & (PAGE - 1)) return -L_EINVAL;
     file = fd_memfile(fd);
     host = fd_host(fd);
     if (!file && host < 0) return -L_EBADF;
-    // A shared mapping of a host file needs memory that the host and the
-    // guest share. The probe does not have it.
-    if (!file && (flags & L_MAP_SHARED) && (prot & 2)) return -L_ENODEV;
+    if (!file && (flags & L_MAP_SHARED)) {
+      shared_host = true;
+      writable = (fcntl(host, F_GETFL) & O_ACCMODE) != O_RDONLY;
+      if ((prot & 2) && !writable) return -13;  // EACCES
+    }
   }
   int64_t ret;
   bool flush = false;
@@ -643,6 +767,17 @@ static int64_t do_mmap(struct gthread* t, uint64_t addr, uint64_t len, int prot,
   }
   if (addr == 0) {
     ret = -L_ENOMEM;
+  } else if (shared_host) {
+    uint64_t delta = 0;
+    int err = 0;
+    struct hostmap* hm = hostmap_new(host, off, len, writable, &delta, &err);
+    if (hm == NULL) {
+      ret = lerr(err);
+    } else {
+      map_region(addr, addr + len, prot, NULL, delta);
+      vmas[vma_lower(addr)].hm = hm;
+      ret = (int64_t)addr;
+    }
   } else {
     map_region(addr, addr + len, prot, file, off);
     ret = (int64_t)addr;
@@ -650,7 +785,7 @@ static int64_t do_mmap(struct gthread* t, uint64_t addr, uint64_t len, int prot,
   if (flush) guest_flush(t);
   else guest_flush(NULL);
   pthread_mutex_unlock(&mm_mu);
-  if (ret > 0 && host >= 0) {
+  if (ret > 0 && host >= 0 && !shared_host) {
     // A private mapping of a host file: a copy of the content.
     for (uint64_t o = 0; o < len; o += PAGE) {
       uint8_t* p = NULL;
@@ -742,7 +877,7 @@ static int64_t do_dontneed(struct gthread* t, uint64_t addr, uint64_t len) {
     }
   }
   for (int i = vma_lower(addr); i < nvma && vmas[i].start < end; i++) {
-    struct clear_arg a = {.private = vmas[i].file == NULL};
+    struct clear_arg a = {.private = vmas[i].file == NULL && vmas[i].hm == NULL};
     pte_range(vmas[i].start > addr ? vmas[i].start : addr, vmas[i].end < end ? vmas[i].end : end, pte_clear, &a);
     flush |= a.any;
   }
@@ -967,6 +1102,21 @@ static int64_t futex_wait(struct gthread* t, uint64_t addr, uint32_t val, uint64
   uint8_t* key = uptr(addr, false);
   struct l_timespec ts = {0, 0};
   if (!key || (addr & 3) || (timeout && !copy_in(timeout, &ts, sizeof(ts)))) return -L_EFAULT;
+  if (in_window(key)) {
+    // Memory of a host file: a process of the host can be the one that
+    // wakes this thread. Wait in slices, because a signal for the thread
+    // can come immediately before the wait starts.
+    uint64_t left = timeout ? (uint64_t)ts.sec * 1000000000ULL + (uint64_t)ts.nsec : UINT64_MAX;
+    if (atomic_load((_Atomic uint32_t*)key) != val) return -L_EAGAIN;
+    for (;;) {
+      if (sig_ready(t)) return -L_EINTR;
+      uint64_t slice = left < 5000000 ? left : 5000000;
+      if (slice == 0) return -L_ETIMEDOUT;
+      int r = os_sync_wait_on_address_with_timeout(key, val, 4, OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, slice);
+      if (r >= 0 || atomic_load((_Atomic uint32_t*)key) != val) return 0;
+      if (errno == ETIMEDOUT && left != UINT64_MAX) left -= slice;
+    }
+  }
   struct waiter w = {.key = key, .t = t, .woken = false};
   pthread_cond_init(&w.cond, NULL);
   int64_t ret = -L_EINTR;
@@ -1006,6 +1156,11 @@ static int64_t futex_wait(struct gthread* t, uint64_t addr, uint32_t val, uint64
 static int64_t futex_wake(uint64_t addr, uint32_t n) {
   uint8_t* key = uptr(addr, false);
   if (!key) return -L_EFAULT;
+  if (in_window(key)) {
+    int r = n > 1 ? os_sync_wake_by_address_all(key, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED)
+                  : os_sync_wake_by_address_any(key, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    return r == 0 ? 1 : 0;
+  }
   int64_t woke = 0;
   pthread_mutex_lock(&futex_mu);
   struct waiter** p = &waiters;
@@ -1199,8 +1354,7 @@ static bool sockaddr_out(uint64_t va, uint64_t lenp) {
 
 static int msg_flags_in(uint64_t l) {
   return ((l & L_MSG_PEEK) ? MSG_PEEK : 0) | ((l & L_MSG_DONTWAIT) ? MSG_DONTWAIT : 0) |
-         ((l & L_MSG_WAITALL) ? MSG_WAITALL : 0) | ((l & L_MSG_EOR) ? MSG_EOR : 0) |
-         ((l & L_MSG_TRUNC) ? MSG_TRUNC : 0);
+         ((l & L_MSG_WAITALL) ? MSG_WAITALL : 0) | ((l & L_MSG_EOR) ? MSG_EOR : 0);
 }
 
 struct l_msghdr {
@@ -1225,18 +1379,8 @@ static int64_t do_msg(bool send, int fd, uint64_t msgp, uint64_t l_flags) {
   if (host < 0) return -L_EBADF;
   if (!copy_in(msgp, &m, sizeof(m))) return -L_EFAULT;
   struct iovec iov[MAX_IOV];
-  int cnt = 0;
-  for (uint64_t i = 0; i < m.iovlen && cnt < MAX_IOV; i++) {
-    uint64_t v[2];
-    size_t got;
-    if (!copy_in(m.iov + i * 16, v, 16)) return -L_EFAULT;
-    if (v[1] == 0) continue;
-    struct iovec part[MAX_IOV];
-    int n = uiov(v[0], v[1], !send, part, &got);
-    if (n < 0) return -L_EFAULT;
-    for (int k = 0; k < n && cnt < MAX_IOV; k++) iov[cnt++] = part[k];
-    if (got < v[1]) break;
-  }
+  int cnt = uiovs(m.iov, m.iovlen, !send, iov);
+  if (cnt < 0) return -L_EFAULT;
   union {
     struct cmsghdr hdr;
     uint8_t buf[CMSG_SPACE(MAX_PASS_FDS * sizeof(int))];
@@ -1378,22 +1522,29 @@ static int64_t do_socket_call(uint64_t nr, uint64_t a[6]) {
       return 0;
     case L_getsockopt: {
       // SOL_SOCKET options of Linux: SO_TYPE 3, SO_ERROR 4, SO_SNDBUF 7,
-      // SO_RCVBUF 8, SO_PEERCRED 17, SO_ACCEPTCONN 30, SO_DOMAIN 39.
+      // SO_RCVBUF 8, SO_PASSCRED 16, SO_PEERCRED 17, SO_ACCEPTCONN 30, SO_DOMAIN 39.
       uint32_t len;
       int32_t val[3] = {0, 0, 0};
       socklen_t hl = sizeof(int);
       if (a[1] != L_SOL_SOCKET || !copy_in(a[4], &len, 4)) return -92;  // ENOPROTOOPT
       uint32_t need = 4;
+      int opt = 0;
       switch (a[2]) {
-        case 3: getsockopt(host, SOL_SOCKET, SO_TYPE, &val[0], &hl); break;
-        case 4: getsockopt(host, SOL_SOCKET, SO_ERROR, &val[0], &hl); break;
-        case 7: getsockopt(host, SOL_SOCKET, SO_SNDBUF, &val[0], &hl); break;
-        case 8: getsockopt(host, SOL_SOCKET, SO_RCVBUF, &val[0], &hl); break;
-        case 30: getsockopt(host, SOL_SOCKET, SO_ACCEPTCONN, &val[0], &hl); break;
+        case 3: opt = SO_TYPE; break;
+        case 4: opt = SO_ERROR; break;
+        case 7: opt = SO_SNDBUF; break;
+        case 8: opt = SO_RCVBUF; break;
+        case 30: opt = SO_ACCEPTCONN; break;
         case 39: val[0] = AF_UNIX; break;
+        case 16: break;             // SO_PASSCRED: off.
         case 17: need = 12; break;  // PID 0, UID 0, GID 0.
-        default: return -92;
+        default:
+          // ENOTSOCK comes before ENOPROTOOPT.
+          if (getsockopt(host, SOL_SOCKET, SO_TYPE, &opt, &hl) != 0) return lerr(errno);
+          return -92;
       }
+      if (opt != 0 && getsockopt(host, SOL_SOCKET, opt, &val[0], &hl) != 0) return lerr(errno);
+      if (opt == 0 && getsockopt(host, SOL_SOCKET, SO_TYPE, &opt, &hl) != 0) return lerr(errno);
       if (len < need) return -L_EINVAL;
       return copy_out(a[3], val, need) && copy_out(a[4], &need, 4) ? 0 : -L_EFAULT;
     }
@@ -1401,29 +1552,83 @@ static int64_t do_socket_call(uint64_t nr, uint64_t a[6]) {
   return -L_ENOSYS;
 }
 
+// ppoll, on a kqueue of its own: poll of the host does not report the
+// shutdown of a socket that has unread data, and has no POLLRDHUP.
 static int64_t do_ppoll(struct gthread* t, uint64_t fdsp, uint64_t n, uint64_t tsp) {
+  const int16_t l_in = 0x1, l_out = 0x4, l_err = 0x8, l_hup = 0x10, l_nval = 0x20, l_rdhup = 0x2000;
   struct {
     int32_t fd;
     int16_t events, revents;
   } l[64];
-  struct pollfd h[64];
   struct l_timespec ts;
   if (n > 64) return -L_EINVAL;
   if (n && !copy_in(fdsp, l, n * 8)) return -L_EFAULT;
   if (tsp && !copy_in(tsp, &ts, sizeof(ts))) return -L_EFAULT;
+  int kq = kqueue();
+  if (kq < 0) return lerr(errno);
+  struct kevent ke;
+  EV_SET(&ke, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  kevent(kq, &ke, 1, NULL, 0, NULL);
+  int ready = 0;
   for (uint64_t i = 0; i < n; i++) {
-    h[i].fd = l[i].fd < 0 ? -1 : fd_pollable(l[i].fd);
-    // POLLIN, POLLPRI, POLLOUT, POLLERR, POLLHUP and POLLNVAL have the
-    // same values on the host.
-    h[i].events = l[i].events & 0x3f;
-    h[i].revents = 0;
+    l[i].revents = 0;
+    if (l[i].fd < 0) continue;
+    int host = fd_pollable(l[i].fd);
+    if (host < 0) {
+      l[i].revents = l_nval;
+      ready++;
+      continue;
+    }
+    // Without POLLIN, the read filter reports only the end of the file:
+    // the low-water mark is above the size of all buffers.
+    bool in = l[i].events & l_in;
+    EV_SET(&ke, host, EVFILT_READ, EV_ADD, in ? 0 : NOTE_LOWAT, in ? 0 : INT32_MAX, (void*)(uintptr_t)i);
+    if (kevent(kq, &ke, 1, NULL, 0, NULL) < 0 && in) {
+      // A file that is always ready, as a regular file.
+      l[i].revents = l[i].events & (l_in | l_out);
+      ready++;
+      continue;
+    }
+    if (l[i].events & l_out) {
+      EV_SET(&ke, host, EVFILT_WRITE, EV_ADD, 0, 0, (void*)(uintptr_t)i);
+      kevent(kq, &ke, 1, NULL, 0, NULL);
+    }
   }
-  if (sig_ready(t)) return -L_EINTR;
-  int r = poll(h, (nfds_t)n, tsp ? (int)(ts.sec * 1000 + ts.nsec / 1000000) : -1);
-  if (r < 0) return lerr(errno);
-  for (uint64_t i = 0; i < n; i++) l[i].revents = h[i].revents & 0x3f;
+  int64_t ret = 0;
+  atomic_store(&t->wait_kq, kq + 1);
+  while (ready == 0) {
+    if (sig_ready(t)) {
+      ret = -L_EINTR;
+      break;
+    }
+    struct kevent kev[64];
+    struct timespec hts = {.tv_sec = tsp ? ts.sec : 0, .tv_nsec = tsp ? ts.nsec : 0};
+    int got = kevent(kq, NULL, 0, kev, 64, tsp ? &hts : NULL);
+    if (got < 0) {
+      ret = lerr(errno);
+      break;
+    }
+    if (got == 0) break;  // Timeout.
+    for (int k = 0; k < got; k++) {
+      if (kev[k].filter == EVFILT_USER) continue;
+      uint64_t i = (uint64_t)(uintptr_t)kev[k].udata;
+      bool eof = kev[k].flags & EV_EOF;
+      int16_t r = 0;
+      if (kev[k].filter == EVFILT_READ) {
+        if (l[i].events & l_in) r |= l_in;
+        if (eof) r |= (l[i].events & l_rdhup) | l_hup;
+      } else {
+        r |= eof ? l_err | l_hup : l_out;
+      }
+      if (r != 0 && l[i].revents == 0) ready++;
+      l[i].revents |= r;
+    }
+  }
+  atomic_store(&t->wait_kq, 0);
+  close(kq);
+  if (ret < 0) return ret;
   if (n && !copy_out(fdsp, l, n * 8)) return -L_EFAULT;
-  return r;
+  return ready;
 }
 
 // ---- Signals.
@@ -1651,6 +1856,7 @@ static void print_stats(void) {
   fprintf(stderr, "# signals: %llu sent, %llu handlers started; %llu faults given to a handler; %llu IRQs\n",
           (unsigned long long)signals_sent, (unsigned long long)signals_delivered,
           (unsigned long long)faults_delivered, (unsigned long long)irqs_injected);
+  fprintf(stderr, "# %llu exits with an unknown reason, run again\n", (unsigned long long)unknown_total);
   fprintf(stderr, "# system calls (number: count):");
   int kinds = 0;
   for (int i = 0; i < MAX_SYSNO; i++) {
@@ -1788,6 +1994,18 @@ static int64_t do_clock(uint64_t id, uint64_t out) {
   return copy_out(out, &ts, sizeof(ts)) ? 0 : -L_EFAULT;
 }
 
+// Stops this process when the parent process with the given ID ends.
+static void* parent_watch(void* arg) {
+  pid_t parent = (pid_t)(intptr_t)arg;
+  int kq = kqueue();
+  struct kevent ke;
+  EV_SET(&ke, parent, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+  if (kevent(kq, &ke, 1, NULL, 0, NULL) < 0 || getppid() != parent) _exit(137);
+  while (kevent(kq, NULL, 0, &ke, 1, NULL) != 1) {
+  }
+  _exit(137);
+}
+
 // Does system call nr of thread t. Returns the result for X0.
 static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
   hv_vcpu_t vcpu = t->vcpu;
@@ -1807,6 +2025,17 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       bool wr = nr == L_writev || nr == L_pwritev || nr == L_pwritev2;
       // An offset of -1 in preadv2 and pwritev2: the file position.
       bool at = nr != L_writev && nr != L_readv && (int64_t)a[3] != -1;
+      struct gfd* vf = fd_get((int)a[0]);
+      if (vf && vf->kind == FD_HOST) {
+        // One call of the host: a socket gives one message for all vectors.
+        struct iovec iov[MAX_IOV];
+        int cnt = uiovs(a[1], a[2], !wr, iov);
+        if (cnt < 0) return -L_EFAULT;
+        ssize_t r;
+        if (at) r = wr ? pwritev(vf->host, iov, cnt, (off_t)a[3]) : preadv(vf->host, iov, cnt, (off_t)a[3]);
+        else r = wr ? writev(vf->host, iov, cnt) : readv(vf->host, iov, cnt);
+        return r < 0 ? lerr(errno) : r;
+      }
       for (uint64_t i = 0; i < a[2]; i++) {
         uint64_t v[2];
         if (!copy_in(a[1] + i * 16, v, 16)) return total ? total : -L_EFAULT;
@@ -2128,9 +2357,19 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       return !out || copy_out(out, lim, sizeof(lim)) ? 0 : -L_EFAULT;
     }
     case L_prctl: {
-      const uint64_t pr_set_name = 15, pr_set_no_new_privs = 38, pr_get_no_new_privs = 39, pr_set_dumpable = 4;
+      const uint64_t pr_set_name = 15, pr_set_no_new_privs = 38, pr_get_no_new_privs = 39, pr_set_dumpable = 4, pr_set_pdeathsig = 1;
       if (a[0] == pr_set_name || a[0] == pr_set_no_new_privs || a[0] == pr_set_dumpable) return 0;
       if (a[0] == pr_get_no_new_privs) return 1;
+      if (a[0] == pr_set_pdeathsig) {
+        // The host has no such signal. A thread waits for the end of the
+        // parent process, and then stops this process.
+        static atomic_flag started = ATOMIC_FLAG_INIT;
+        pthread_t th;
+        if (a[1] != 0 && !atomic_flag_test_and_set(&started)) {
+          pthread_create(&th, NULL, parent_watch, (void*)(intptr_t)getppid());
+        }
+        return 0;
+      }
       return -L_EINVAL;
     }
     case L_clone: {
@@ -2200,6 +2439,7 @@ static void* thread_main(void* arg) {
   pthread_mutex_lock(&threads_mu);
   if (t->tid < MAX_THREADS) threads[t->tid] = t;
   pthread_mutex_unlock(&threads_mu);
+  int unknown_exits = 0;
   for (;;) {
     if (atomic_load(&t->pending) != 0) deliver_pending(t);
     CHECK(hv_vcpu_run(vcpu));
@@ -2211,6 +2451,13 @@ static void* thread_main(void* arg) {
     if (ex->reason == HV_EXIT_REASON_VTIMER_ACTIVATED || ex->reason == HV_EXIT_REASON_CANCELED) {
       continue;
     }
+    // Hypervisor.framework gives this exit, which has no documentation,
+    // when the host must read a page of a file. The next run continues.
+    if (ex->reason == HV_EXIT_REASON_UNKNOWN && ++unknown_exits <= 1000) {
+      atomic_fetch_add(&unknown_total, 1);
+      continue;
+    }
+    if (ex->reason != HV_EXIT_REASON_UNKNOWN) unknown_exits = 0;
     uint64_t esr = ex->exception.syndrome;
     uint64_t esr1 = sysreg(vcpu, HV_SYS_REG_ESR_EL1);
     uint64_t ec = ESR_EC(esr1);
@@ -2345,6 +2592,8 @@ static void term_handler(int sig) {
   _exit(143);
 }
 
+#define MAX_ENV 128
+
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc < 2) {
@@ -2367,8 +2616,14 @@ int main(int argc, char** argv) {
   signal(SIGTERM, term_handler);
   CHECK(hv_vm_create(NULL));
 
-  ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-  if (ram == MAP_FAILED) {
+  // Addresses of the host for all guest-physical addresses: the RAM, then
+  // the window for host files.
+  uint32_t ipa_bits = 36;
+  hv_vm_config_get_default_ipa_size(&ipa_bits);
+  window_end = 1ULL << (ipa_bits > 40 ? 40 : ipa_bits);
+  if (window_end < RAM_SIZE) die("the guest-physical address space is too small");
+  ram = mmap(NULL, window_end, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+  if (ram == MAP_FAILED || mprotect(ram, RAM_SIZE, PROT_READ | PROT_WRITE) != 0) {
     perror("mmap");
     return 1;
   }
@@ -2407,7 +2662,7 @@ int main(int argc, char** argv) {
   // The initial stack: argc, argv, envp, auxv.
   map_region(STACK_TOP - STACK_SIZE, STACK_TOP, 3, NULL, 0);
   uint64_t strs = STACK_TOP - 0x10000;
-  uint64_t init[64 + 24];
+  uint64_t init[64 + MAX_ENV + 24];
   int n = 0;
   if (argc - 1 > 64) {
     fprintf(stderr, "too many arguments\n");
@@ -2424,6 +2679,15 @@ int main(int argc, char** argv) {
     str += strlen(argv[i]) + 1;
   }
   init[n++] = 0;  // The end of argv.
+  // The environment of this process is the environment of the program.
+  extern char** environ;
+  for (char** e = environ; *e && n < 64 + MAX_ENV; e++) {
+    if (strncmp(*e, "EL1_", 4) == 0) continue;  // Settings of this layer.
+    if (str + strlen(*e) + 1 > STACK_TOP - 16) break;
+    init[n++] = str;
+    copy_out(str, *e, strlen(*e) + 1);
+    str += strlen(*e) + 1;
+  }
   init[n++] = 0;  // The end of envp.
   const uint64_t auxv[] = {
       3, elf_phdr_va,  // AT_PHDR
