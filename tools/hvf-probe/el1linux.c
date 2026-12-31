@@ -49,7 +49,9 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1912,12 +1914,60 @@ static int64_t do_rw(uint64_t nr, uint64_t a[6]) {
 
 // Files of Linux that the host does not have. The program gets a memory
 // file with the content.
-static const struct {
+static struct {
   const char* path;
   const char* content;
+  size_t len;
 } linux_files[] = {
-    {"/proc/sys/vm/mmap_min_addr", "65536\n"},
+    {"/proc/sys/vm/mmap_min_addr", "65536\n", 6},
+    {"/proc/self/auxv", NULL, 0},
+    {"/proc/cpuinfo", NULL, 0},
 };
+
+// The HWCAP bits of Linux and the sysctl of the host for each feature. The
+// program runs on the CPU of the host.
+static const struct {
+  int bit;
+  const char* sysctl;
+} hwcaps[] = {
+    {0, "hw.optional.floatingpoint"},  {1, "hw.optional.arm.AdvSIMD"},     {3, "hw.optional.arm.FEAT_AES"},
+    {4, "hw.optional.arm.FEAT_PMULL"}, {5, "hw.optional.arm.FEAT_SHA1"},   {6, "hw.optional.arm.FEAT_SHA256"},
+    {7, "hw.optional.arm.FEAT_CRC32"}, {8, "hw.optional.arm.FEAT_LSE"},    {9, "hw.optional.arm.FEAT_FP16"},
+    {10, "hw.optional.arm.FEAT_FP16"}, {12, "hw.optional.arm.FEAT_RDM"},   {13, "hw.optional.arm.FEAT_JSCVT"},
+    {14, "hw.optional.arm.FEAT_FCMA"}, {15, "hw.optional.arm.FEAT_LRCPC"}, {16, "hw.optional.arm.FEAT_DPB"},
+    {17, "hw.optional.arm.FEAT_SHA3"}, {20, "hw.optional.arm.FEAT_DotProd"}, {21, "hw.optional.arm.FEAT_SHA512"},
+    {23, "hw.optional.arm.FEAT_FHM"},  {24, "hw.optional.arm.FEAT_DIT"},   {25, "hw.optional.arm.FEAT_LSE2"},
+    {26, "hw.optional.arm.FEAT_LRCPC2"}, {27, "hw.optional.arm.FEAT_FlagM"},
+};
+
+static uint64_t host_hwcap(void) {
+  uint64_t cap = 0;
+  for (size_t i = 0; i < sizeof(hwcaps) / sizeof(hwcaps[0]); i++) {
+    uint32_t v = 0;
+    size_t n = sizeof(v);
+    if (sysctlbyname(hwcaps[i].sysctl, &v, &n, NULL, 0) == 0 && v != 0) cap |= 1ULL << hwcaps[i].bit;
+  }
+  return cap;
+}
+
+// Makes /proc/self/auxv and /proc/cpuinfo.
+static void linux_files_init(const uint64_t* auxv, size_t auxv_len) {
+  static uint8_t auxv_copy[256];
+  static char cpuinfo[256];
+  uint64_t tb = 0;
+  size_t n = sizeof(tb);
+  if (auxv_len > sizeof(auxv_copy)) die("the auxiliary vector is too long");
+  memcpy(auxv_copy, auxv, auxv_len);
+  linux_files[1].content = (const char*)auxv_copy;
+  linux_files[1].len = auxv_len;
+  sysctlbyname("hw.tbfrequency", &tb, &n, NULL, 0);
+  // Linux shows two times the frequency of the timer as BogoMIPS. 0x61 is Apple.
+  linux_files[2].len = (size_t)snprintf(cpuinfo, sizeof(cpuinfo),
+                                        "processor\t: 0\nBogoMIPS\t: %.2f\nCPU implementer\t: 0x61\n"
+                                        "CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n",
+                                        (double)(2 * tb) / 1e6);
+  linux_files[2].content = cpuinfo;
+}
 
 // Returns true if the host must not see the path.
 static bool linux_only(const char* path) {
@@ -1932,7 +1982,7 @@ static int64_t do_open(uint64_t a[6]) {
   for (size_t i = 0; i < sizeof(linux_files) / sizeof(linux_files[0]); i++) {
     if (strcmp(path, linux_files[i].path) != 0) continue;
     struct memfile* f = calloc(1, sizeof(*f));
-    size_t n = strlen(linux_files[i].content);
+    size_t n = linux_files[i].len;
     pthread_mutex_lock(&mm_mu);
     for (size_t o = 0; o < n; o += PAGE) {
       memcpy(ram + memfile_page(f, o / PAGE, true), linux_files[i].content + o, n - o < PAGE ? n - o : PAGE);
@@ -2007,6 +2057,121 @@ static void* parent_watch(void* arg) {
 }
 
 // Does system call nr of thread t. Returns the result for X0.
+// ---- Terminals.
+//
+// The termios of Linux and the termios of the host have different
+// layouts, flag values and indexes of control characters. A set reads the
+// termios of the host first and changes only what Linux can express.
+
+struct flag_pair {
+  uint32_t l;   // Linux
+  tcflag_t h;   // host
+};
+static const struct flag_pair tty_iflags[] = {
+    {01, IGNBRK}, {02, BRKINT}, {04, IGNPAR}, {010, PARMRK}, {020, INPCK}, {040, ISTRIP}, {0100, INLCR},
+    {0200, IGNCR}, {0400, ICRNL}, {02000, IXON}, {04000, IXANY}, {010000, IXOFF}, {020000, IMAXBEL},
+    {040000, IUTF8}, {0, 0}};
+static const struct flag_pair tty_oflags[] = {{01, OPOST}, {04, ONLCR}, {010, OCRNL}, {020, ONOCR}, {040, ONLRET}, {0, 0}};
+static const struct flag_pair tty_cflags[] = {
+    {0100, CSTOPB}, {0200, CREAD}, {0400, PARENB}, {01000, PARODD}, {02000, HUPCL}, {04000, CLOCAL}, {0, 0}};
+static const struct flag_pair tty_lflags[] = {
+    {01, ISIG}, {02, ICANON}, {010, ECHO}, {020, ECHOE}, {040, ECHOK}, {0100, ECHONL}, {0200, NOFLSH},
+    {0400, TOSTOP}, {01000, ECHOCTL}, {02000, ECHOPRT}, {04000, ECHOKE}, {010000, FLUSHO}, {040000, PENDIN},
+    {0100000, IEXTEN}, {0200000, EXTPROC}, {0, 0}};
+// Linux index, host index.
+static const int tty_cc[][2] = {{0, VINTR}, {1, VQUIT}, {2, VERASE}, {3, VKILL}, {4, VEOF}, {5, VTIME},
+                                {6, VMIN}, {8, VSTART}, {9, VSTOP}, {10, VSUSP}, {11, VEOL}, {12, VREPRINT},
+                                {13, VDISCARD}, {14, VWERASE}, {15, VLNEXT}, {16, VEOL2}};
+
+static uint32_t flags_to_linux(const struct flag_pair* p, tcflag_t h) {
+  uint32_t l = 0;
+  for (; p->l; p++) {
+    if (h & p->h) l |= p->l;
+  }
+  return l;
+}
+
+static tcflag_t flags_to_host(const struct flag_pair* p, uint32_t l, tcflag_t h) {
+  for (; p->l; p++) {
+    if (l & p->l) h |= p->h;
+    else h &= ~p->h;
+  }
+  return h;
+}
+
+struct l_termios2 {
+  uint32_t iflag, oflag, cflag, lflag;
+  uint8_t line, cc[19];
+  uint32_t ispeed, ospeed;
+};
+
+static int64_t do_ioctl(int fd, uint64_t req, uint64_t arg) {
+  struct gfd* f = fd_get(fd);
+  if (!f) return -L_EBADF;
+  if (f->kind != FD_HOST) return -L_ENOTTY;
+  int host = f->host;
+  struct termios t;
+  struct l_termios2 l;
+  switch (req) {
+    case 0x5401:        // TCGETS
+    case 0x802c542a: {  // TCGETS2
+      if (tcgetattr(host, &t) != 0) return lerr(errno);
+      memset(&l, 0, sizeof(l));
+      l.iflag = flags_to_linux(tty_iflags, t.c_iflag);
+      l.oflag = flags_to_linux(tty_oflags, t.c_oflag);
+      // CSIZE of Linux is 060. B38400 is 017.
+      tcflag_t size = t.c_cflag & CSIZE;
+      l.cflag = flags_to_linux(tty_cflags, t.c_cflag) | (size == CS8 ? 060 : size == CS7 ? 040 : size == CS6 ? 020 : 0) | 017;
+      l.lflag = flags_to_linux(tty_lflags, t.c_lflag);
+      for (size_t i = 0; i < sizeof(tty_cc) / sizeof(tty_cc[0]); i++) l.cc[tty_cc[i][0]] = t.c_cc[tty_cc[i][1]];
+      l.ispeed = l.ospeed = 38400;
+      return copy_out(arg, &l, req == 0x5401 ? 36 : 44) ? 0 : -L_EFAULT;
+    }
+    case 0x5402: case 0x5403: case 0x5404:                  // TCSETS, TCSETSW, TCSETSF
+    case 0x402c542b: case 0x402c542c: case 0x402c542d: {    // TCSETS2, TCSETSW2, TCSETSF2
+      int how = (req & 0xff) == 0x02 || (req & 0xff) == 0x2b ? TCSANOW : (req & 0xff) == 0x03 || (req & 0xff) == 0x2c ? TCSADRAIN : TCSAFLUSH;
+      if (!copy_in(arg, &l, 36)) return -L_EFAULT;
+      if (tcgetattr(host, &t) != 0) return lerr(errno);
+      t.c_iflag = flags_to_host(tty_iflags, l.iflag, t.c_iflag);
+      t.c_oflag = flags_to_host(tty_oflags, l.oflag, t.c_oflag);
+      t.c_cflag = flags_to_host(tty_cflags, l.cflag, t.c_cflag) & ~(tcflag_t)CSIZE;
+      uint32_t size = l.cflag & 060;
+      t.c_cflag |= size == 060 ? CS8 : size == 040 ? CS7 : size == 020 ? CS6 : CS5;
+      t.c_lflag = flags_to_host(tty_lflags, l.lflag, t.c_lflag);
+      for (size_t i = 0; i < sizeof(tty_cc) / sizeof(tty_cc[0]); i++) t.c_cc[tty_cc[i][1]] = l.cc[tty_cc[i][0]];
+      return tcsetattr(host, how, &t) != 0 ? lerr(errno) : 0;
+    }
+    case 0x5413: {  // TIOCGWINSZ
+      struct winsize w;
+      if (ioctl(host, TIOCGWINSZ, &w) != 0) return lerr(errno);
+      return copy_out(arg, &w, sizeof(w)) ? 0 : -L_EFAULT;
+    }
+    case 0x5414: {  // TIOCSWINSZ
+      struct winsize w;
+      if (!copy_in(arg, &w, sizeof(w))) return -L_EFAULT;
+      return ioctl(host, TIOCSWINSZ, &w) != 0 ? lerr(errno) : 0;
+    }
+    case 0x541b:    // FIONREAD
+    case 0x5411: {  // TIOCOUTQ
+      int n = 0;
+      if (ioctl(host, req == 0x541b ? FIONREAD : TIOCOUTQ, &n) != 0) return lerr(errno);
+      return copy_out(arg, &n, sizeof(n)) ? 0 : -L_EFAULT;
+    }
+    case 0x540f: {  // TIOCGPGRP
+      int32_t pg = tcgetpgrp(host);
+      if (pg < 0) return lerr(errno);
+      return copy_out(arg, &pg, sizeof(pg)) ? 0 : -L_EFAULT;
+    }
+    case 0x5410: {  // TIOCSPGRP
+      int32_t pg;
+      if (!copy_in(arg, &pg, sizeof(pg))) return -L_EFAULT;
+      return tcsetpgrp(host, pg) != 0 ? lerr(errno) : 0;
+    }
+    default:
+      return -L_ENOTTY;
+  }
+}
+
 static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
   hv_vcpu_t vcpu = t->vcpu;
   switch (nr) {
@@ -2160,7 +2325,7 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       return 0;
     }
     case L_ioctl:
-      return -L_ENOTTY;
+      return do_ioctl((int)a[0], a[1], a[2]);
     case L_pipe2: {
       int p[2];
       if (pipe(p) != 0) return lerr(errno);
@@ -2202,8 +2367,22 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
     }
     case L_fallocate: {
       struct memfile* f = fd_memfile((int)a[0]);
-      if (!f) return -L_EBADF;
       const uint64_t punch_hole = 2;
+      if (!f) {
+        int host = fd_host((int)a[0]);
+        struct stat st;
+        if (host < 0) return -L_EBADF;
+        if (a[1] & punch_hole) {
+          // The range has full blocks of the file system (4 KiB on APFS).
+          fpunchhole_t hole = {.fp_offset = (off_t)a[2], .fp_length = (off_t)a[3]};
+          return fcntl(host, F_PUNCHHOLE, &hole) != 0 ? lerr(errno) : 0;
+        }
+        if (a[1] != 0) return -95;  // EOPNOTSUPP
+        // Mode 0: the file has the range. The file is sparse on the host.
+        if (fstat(host, &st) != 0) return lerr(errno);
+        if ((off_t)(a[2] + a[3]) > st.st_size && ftruncate(host, (off_t)(a[2] + a[3])) != 0) return lerr(errno);
+        return 0;
+      }
       if (a[1] & punch_hole) {
         // The pages stay in the file, with zero content.
         pthread_mutex_lock(&mm_mu);
@@ -2412,6 +2591,10 @@ static void vcpu_setup(hv_vcpu_t vcpu, struct gthread* t) {
                        (28ULL << 16) | (1ULL << 24) | (1ULL << 26) | (3ULL << 28) | (2ULL << 30) |
                        (1ULL << 32);
   CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TCR_EL1, tcr));
+  // As Linux does, EL0 can read CTR_EL0 (UCT), use DC ZVA (DZE) and use
+  // the cache instructions (UCI). The other bits are RES1, M, C and I.
+  const uint64_t sctlr = 0x30D00800ULL | (1 << 0) | (1 << 2) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 26);
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SCTLR_EL1, sctlr));
   CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, pt_root));
   CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR1_EL1, sys_root));
   CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, SYS_VA));
@@ -2695,10 +2878,11 @@ int main(int argc, char** argv) {
       5, elf_phnum,    // AT_PHNUM
       9, entry,        // AT_ENTRY
       6, PAGE,    // AT_PAGESZ
-      16, 0x1fb,  // AT_HWCAP: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS
+      16, host_hwcap(),  // AT_HWCAP
       25, strs,   // AT_RANDOM
       0, 0,       // AT_NULL
   };
+  linux_files_init(auxv, sizeof(auxv));
   memcpy(&init[n], auxv, sizeof(auxv));
   n += (int)(sizeof(auxv) / 8);
   uint64_t sp = (strs - (uint64_t)n * 8) & ~0xfULL;
