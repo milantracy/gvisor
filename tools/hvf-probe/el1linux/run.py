@@ -135,6 +135,13 @@ def main():
         try:
             c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c.connect(path)
+            # The loopback interface, as runsc gives it with --network=none.
+            call(c, "containerManager.SetNetworkArgs", {"LoopbackLinks": [{
+                "Name": "lo",
+                "Addresses": ["127.0.0.1/8", "::1/128"],
+                "Routes": [{"Destination": "127.0.0.0/8", "Gateway": "", "MTU": 0},
+                           {"Destination": "::1/128", "Gateway": "", "MTU": 0}],
+            }]})
             call(c, "containerManager.StartRoot", {"CID": "el1"})
             status = call(c, "containerManager.Wait", "el1")
         except Exception as e:  # pylint: disable=broad-except

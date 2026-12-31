@@ -42,6 +42,7 @@
 #include <sys/ioctl.h>
 #include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -109,6 +110,7 @@ enum {
   L_accept = 202, L_connect = 203, L_getsockname = 204, L_getpeername = 205,
   L_sendto = 206, L_recvfrom = 207, L_setsockopt = 208, L_getsockopt = 209,
   L_shutdown = 210, L_sendmsg = 211, L_recvmsg = 212, L_accept4 = 242,
+  L_fstatfs = 44, L_preadv = 69, L_pwritev = 70, L_preadv2 = 286, L_pwritev2 = 287,
   L_recvmmsg = 243, L_sendmmsg = 269, L_seccomp = 277, L_mseal = 462,
   L_prlimit64 = 261, L_getrandom = 278, L_memfd_create = 279,
   L_membarrier = 283, L_rseq = 293, L_faccessat2 = 439,
@@ -1796,18 +1798,45 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
     case L_pwrite64:
       return do_rw(nr, a);
     case L_writev:
-    case L_readv: {
+    case L_readv:
+    case L_pwritev:
+    case L_preadv:
+    case L_pwritev2:
+    case L_preadv2: {
       int64_t total = 0;
+      bool wr = nr == L_writev || nr == L_pwritev || nr == L_pwritev2;
+      // An offset of -1 in preadv2 and pwritev2: the file position.
+      bool at = nr != L_writev && nr != L_readv && (int64_t)a[3] != -1;
       for (uint64_t i = 0; i < a[2]; i++) {
         uint64_t v[2];
         if (!copy_in(a[1] + i * 16, v, 16)) return total ? total : -L_EFAULT;
-        uint64_t b[6] = {a[0], v[0], v[1]};
-        int64_t r = do_rw(nr == L_writev ? L_write : L_read, b);
+        uint64_t b[6] = {a[0], v[0], v[1], a[3] + (uint64_t)total};
+        int64_t r = do_rw(at ? (wr ? L_pwrite64 : L_pread64) : (wr ? L_write : L_read), b);
         if (r < 0) return total ? total : r;
         total += r;
         if ((uint64_t)r < v[1]) break;
       }
       return total;
+    }
+    case L_fstatfs: {
+      // struct statfs of Linux: 15 fields of 8 bytes. The type is that of
+      // a tmpfs for a memory file, and that of ext4 for a host file.
+      uint64_t out[15] = {0};
+      struct gfd* f = fd_get((int)a[0]);
+      struct statfs sf;
+      if (!f) return -L_EBADF;
+      out[0] = f->kind == FD_MEMFD ? 0x01021994 : 0xef53;
+      out[1] = PAGE;
+      out[8] = 255;
+      out[9] = PAGE;
+      if (f->kind == FD_HOST && fstatfs(f->host, &sf) == 0) {
+        out[2] = sf.f_blocks * sf.f_bsize / PAGE;
+        out[3] = sf.f_bfree * sf.f_bsize / PAGE;
+        out[4] = sf.f_bavail * sf.f_bsize / PAGE;
+        out[5] = sf.f_files;
+        out[6] = sf.f_ffree;
+      }
+      return copy_out(a[1], out, sizeof(out)) ? 0 : -L_EFAULT;
     }
     case L_lseek: {
       struct gfd* f = fd_get((int)a[0]);
