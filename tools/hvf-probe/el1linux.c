@@ -1,0 +1,1781 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Probe 13: the Linux build of runsc at guest EL1.
+//
+// Question: what must the host do so that the Sentry, built for linux/arm64
+// and not changed, runs at guest EL1 with all of its memory in the guest?
+//
+// The probe is a small Linux process layer. The program has a 48-bit
+// address space with 4 KiB pages. The host makes the stage-1 page tables
+// of the program, and gives pages from the guest RAM when the program
+// touches them. An SVC of the program goes to the EL1 vector, which exits
+// with HVC, and the host does the system call. Each thread of the program
+// is a host thread with its own vCPU.
+//
+// Environment:
+//   EL1_TRACE=1  print each system call.
+//
+// Usage: el1linux ELF [ARG...]
+
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach_time.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "probe.h"
+
+// ---- Layout.
+
+#define PAGE 0x1000ULL
+#define RAM_SIZE (16ULL << 30)             // Guest RAM at IPA 0: the page pool.
+#define TASK_SIZE (1ULL << 48)             // The address space of the program.
+#define STACK_TOP 0x0000fffff0000000ULL
+#define STACK_SIZE (8ULL << 20)
+#define SYS_VA 0xfffffff000000000ULL       // Vectors, for EL1 only (TTBR1).
+#define STUB_VA (SYS_VA + PAGE)
+#define STUB_SIGRET 0x0                    // "mov x8, #139; svc #0"
+#define STUB_FLUSH 0x10                    // "tlbi vmalle1is; dsb ish; isb; hvc"
+#define HVC_FLUSHED 0x1f0
+
+static uint8_t* ram;
+static bool trace;
+
+// Linux arm64 system call numbers.
+enum {
+  L_getcwd = 17, L_eventfd2 = 19, L_epoll_create1 = 20, L_epoll_ctl = 21,
+  L_epoll_pwait = 22, L_dup = 23, L_dup3 = 24, L_fcntl = 25, L_ioctl = 29,
+  L_ftruncate = 46, L_fallocate = 47, L_faccessat = 48, L_chdir = 49,
+  L_openat = 56, L_close = 57, L_pipe2 = 59, L_getdents64 = 61, L_lseek = 62,
+  L_read = 63, L_write = 64, L_readv = 65, L_writev = 66, L_pread64 = 67,
+  L_pwrite64 = 68, L_ppoll = 73, L_readlinkat = 78, L_newfstatat = 79,
+  L_fstat = 80, L_capget = 90, L_capset = 91, L_exit = 93, L_exit_group = 94,
+  L_set_tid_address = 96, L_futex = 98, L_set_robust_list = 99,
+  L_nanosleep = 101, L_clock_gettime = 113, L_clock_getres = 114,
+  L_sched_getaffinity = 123, L_sched_yield = 124, L_kill = 129,
+  L_tgkill = 131, L_sigaltstack = 132, L_rt_sigaction = 134,
+  L_rt_sigprocmask = 135, L_rt_sigreturn = 139, L_setpriority = 140,
+  L_getpriority = 141, L_setsid = 157, L_uname = 160, L_getrlimit = 163,
+  L_getrusage = 165, L_umask = 166, L_prctl = 167, L_gettimeofday = 169,
+  L_getpid = 172, L_getppid = 173, L_getuid = 174, L_geteuid = 175,
+  L_getgid = 176, L_getegid = 177, L_gettid = 178, L_sysinfo = 179,
+  L_brk = 214, L_munmap = 215, L_mremap = 216, L_clone = 220, L_execve = 221,
+  L_mmap = 222, L_mprotect = 226, L_mincore = 232, L_madvise = 233,
+  L_prlimit64 = 261, L_getrandom = 278, L_memfd_create = 279,
+  L_membarrier = 283, L_rseq = 293, L_faccessat2 = 439,
+};
+#define MAX_SYSNO 512
+static _Atomic uint64_t sys_count[MAX_SYSNO];
+static _Atomic uint64_t sys_unknown[MAX_SYSNO];
+static _Atomic uint64_t threads_made = 1;
+static _Atomic uint64_t exits_total, demand_faults, flushes;
+
+// Linux errno values.
+#define L_EPERM 1
+#define L_ENOENT 2
+#define L_ESRCH 3
+#define L_EINTR 4
+#define L_EBADF 9
+#define L_EAGAIN 11
+#define L_ENOMEM 12
+#define L_EFAULT 14
+#define L_EEXIST 17
+#define L_ENODEV 19
+#define L_EINVAL 22
+#define L_EMFILE 24
+#define L_ENOTTY 25
+#define L_ERANGE 34
+#define L_ENOSYS 38
+#define L_ETIMEDOUT 110
+
+// Returns the Linux value of a host errno.
+static int64_t lerr(int e) {
+  if (e <= 10 || (e >= 12 && e <= 34)) return -e;
+  switch (e) {
+    case EDEADLK: return -35;
+    case EAGAIN: return -L_EAGAIN;
+    case EINPROGRESS: return -115;
+    case EALREADY: return -114;
+    case ENOTSOCK: return -88;
+    case EDESTADDRREQ: return -89;
+    case EMSGSIZE: return -90;
+    case EPROTOTYPE: return -91;
+    case ENOPROTOOPT: return -92;
+    case EPROTONOSUPPORT: return -93;
+    case ENOTSUP: return -95;
+    case EOPNOTSUPP: return -95;
+    case EAFNOSUPPORT: return -97;
+    case EADDRINUSE: return -98;
+    case EADDRNOTAVAIL: return -99;
+    case ENETDOWN: return -100;
+    case ENETUNREACH: return -101;
+    case ECONNABORTED: return -103;
+    case ECONNRESET: return -104;
+    case ENOBUFS: return -105;
+    case EISCONN: return -106;
+    case ENOTCONN: return -107;
+    case ETIMEDOUT: return -L_ETIMEDOUT;
+    case ECONNREFUSED: return -111;
+    case ELOOP: return -40;
+    case ENAMETOOLONG: return -36;
+    case ENOTEMPTY: return -39;
+    case ENOSYS: return -L_ENOSYS;
+    case EOVERFLOW: return -75;
+    default: return -5;  // EIO
+  }
+}
+
+struct l_timespec {
+  int64_t sec, nsec;
+};
+
+struct gthread {
+  uint64_t x[31];
+  uint64_t pc, cpsr, sp, tpidr;
+  uint64_t tid;
+  hv_vcpu_t vcpu;
+  hv_vcpu_exit_t* ex;
+  pthread_t pthread;
+  // Signals.
+  uint64_t mask;
+  _Atomic uint64_t pending;
+  uint64_t alt_sp, alt_size;
+  uint32_t alt_flags;
+};
+
+#define MAX_THREADS 4096
+static pthread_mutex_t threads_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct gthread* threads[MAX_THREADS];
+
+static void* thread_main(void* arg);
+static void print_stats(void);
+
+static bool sig_ready(struct gthread* t) {
+  return (atomic_load(&t->pending) & ~t->mask) != 0;
+}
+
+static uint64_t reg(hv_vcpu_t v, hv_reg_t r) {
+  uint64_t x;
+  CHECK(hv_vcpu_get_reg(v, r, &x));
+  return x;
+}
+static uint64_t sysreg(hv_vcpu_t v, hv_sys_reg_t r) {
+  uint64_t x;
+  CHECK(hv_vcpu_get_sys_reg(v, r, &x));
+  return x;
+}
+
+static void die(const char* what) {
+  fprintf(stderr, "el1linux: %s\n", what);
+  print_stats();
+  exit(3);
+}
+
+// ---- Pages of the guest RAM.
+
+static pthread_mutex_t mm_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t pool_next = PAGE;  // Page 0 is not used.
+static uint32_t* pool_free;
+static size_t pool_nfree, pool_cap;
+static uint64_t pool_used;
+
+// Returns the IPA of a zero page.
+static uint64_t page_alloc(void) {
+  pool_used++;
+  if (pool_nfree > 0) {
+    uint64_t ipa = (uint64_t)pool_free[--pool_nfree] * PAGE;
+    memset(ram + ipa, 0, PAGE);
+    return ipa;
+  }
+  if (pool_next >= RAM_SIZE) die("out of guest RAM");
+  uint64_t ipa = pool_next;
+  pool_next += PAGE;
+  return ipa;
+}
+
+static void page_free(uint64_t ipa) {
+  if (pool_nfree == pool_cap) {
+    pool_cap = pool_cap ? pool_cap * 2 : 4096;
+    pool_free = realloc(pool_free, pool_cap * sizeof(*pool_free));
+  }
+  pool_free[pool_nfree++] = (uint32_t)(ipa / PAGE);
+  pool_used--;
+}
+
+// Pages that have no page table entry now, but that a TLB can still have.
+static uint64_t* freeq;
+static size_t freeq_n, freeq_cap;
+
+static void freeq_add(uint64_t ipa) {
+  if (freeq_n == freeq_cap) {
+    freeq_cap = freeq_cap ? freeq_cap * 2 : 1024;
+    freeq = realloc(freeq, freeq_cap * sizeof(*freeq));
+  }
+  freeq[freeq_n++] = ipa;
+}
+
+// ---- Memory files (memfd). The pages are in the guest RAM, so a mapping
+// of the file is a page table entry and no more.
+
+struct memfile {
+  uint64_t size;
+  uint32_t* pages;  // Page number in the RAM, or 0.
+  size_t npages;
+};
+
+// Returns the IPA of page n of the file. Makes the page if create is set.
+static uint64_t memfile_page(struct memfile* f, uint64_t n, bool create) {
+  if (n >= f->npages) {
+    if (!create) return 0;
+    size_t want = f->npages ? f->npages : 1024;
+    while (want <= n) want *= 2;
+    f->pages = realloc(f->pages, want * sizeof(*f->pages));
+    memset(f->pages + f->npages, 0, (want - f->npages) * sizeof(*f->pages));
+    f->npages = want;
+  }
+  if (f->pages[n] == 0 && create) f->pages[n] = (uint32_t)(page_alloc() / PAGE);
+  return (uint64_t)f->pages[n] * PAGE;
+}
+
+// ---- Stage-1 page tables of the program: 4 levels, 4 KiB pages.
+
+#define PTE_VALID 3ULL
+#define PTE_KEPT 2ULL  // The entry has a page, but the access is PROT_NONE.
+#define PTE_ADDR 0x0000fffffffff000ULL
+#define PTE_AF (1ULL << 10)
+#define PTE_SH (3ULL << 8)
+#define PTE_RO (1ULL << 7)
+#define PTE_PXN (1ULL << 53)
+#define PTE_UXN (1ULL << 54)
+
+static uint64_t pt_root;
+
+static uint64_t* pt(uint64_t ipa) { return (uint64_t*)(ram + ipa); }
+
+static uint64_t pte_attrs(int prot) {
+  uint64_t a = PTE_AF | PTE_SH | PTE_UXN | PTE_VALID;
+  if (!(prot & 2)) a |= PTE_RO;
+  if (!(prot & 4)) a |= PTE_PXN;
+  return a;
+}
+
+static uint64_t* pte_get(uint64_t va, bool create) {
+  uint64_t* t = pt(pt_root);
+  for (int shift = 39; shift > 12; shift -= 9) {
+    uint64_t* e = &t[(va >> shift) & 0x1ff];
+    if (!(*e & 1)) {
+      if (!create) return NULL;
+      pool_used--;  // Not counted as memory of the program.
+      *e = page_alloc() | PTE_VALID;
+    }
+    t = pt(*e & PTE_ADDR);
+  }
+  return &t[(va >> 12) & 0x1ff];
+}
+
+typedef void (*pte_fn)(uint64_t* pte, void* arg);
+
+// Calls fn for each entry in [start, end) that is not zero.
+static void pte_walk(uint64_t* t, int shift, uint64_t base, uint64_t start, uint64_t end,
+                     pte_fn fn, void* arg) {
+  uint64_t span = 1ULL << shift;
+  for (uint64_t i = (start - base) >> shift; i < 512; i++) {
+    uint64_t va = base + i * span;
+    if (va >= end) break;
+    if (shift == 12) {
+      if (t[i]) fn(&t[i], arg);
+    } else if (t[i] & 1) {
+      pte_walk(pt(t[i] & PTE_ADDR), shift - 9, va, start > va ? start : va,
+               end < va + span ? end : va + span, fn, arg);
+    }
+  }
+}
+
+static void pte_range(uint64_t start, uint64_t end, pte_fn fn, void* arg) {
+  pte_walk(pt(pt_root), 39, 0, start, end, fn, arg);
+}
+
+// ---- The address space: a sorted list of areas.
+
+struct vma {
+  uint64_t start, end;
+  int prot;
+  struct memfile* file;  // NULL: private memory.
+  uint64_t off;
+};
+static struct vma* vmas;
+static int nvma, capvma;
+static uint64_t mmap_next = STACK_TOP - STACK_SIZE - (1ULL << 30);
+
+// Returns the index of the first area that ends after addr.
+static int vma_lower(uint64_t addr) {
+  int lo = 0, hi = nvma;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (vmas[mid].end > addr) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+static void vma_insert(int i, struct vma v) {
+  if (nvma == capvma) {
+    capvma = capvma ? capvma * 2 : 256;
+    vmas = realloc(vmas, (size_t)capvma * sizeof(*vmas));
+  }
+  memmove(&vmas[i + 1], &vmas[i], (size_t)(nvma - i) * sizeof(*vmas));
+  vmas[i] = v;
+  nvma++;
+}
+
+// Makes addr a border between areas.
+static void vma_split(uint64_t addr) {
+  int i = vma_lower(addr);
+  if (i < nvma && vmas[i].start < addr) {
+    struct vma hi = vmas[i];
+    hi.start = addr;
+    if (hi.file) hi.off += addr - vmas[i].start;
+    vmas[i].end = addr;
+    vma_insert(i + 1, hi);
+  }
+}
+
+static bool range_free(uint64_t start, uint64_t end) {
+  int i = vma_lower(start);
+  return i == nvma || vmas[i].start >= end;
+}
+
+struct clear_arg {
+  bool private;
+  bool any;
+};
+
+static void pte_clear(uint64_t* pte, void* varg) {
+  struct clear_arg* a = varg;
+  if (a->private) freeq_add(*pte & PTE_ADDR);
+  if (*pte & 1) a->any = true;
+  *pte = 0;
+}
+
+// Removes the areas in [start, end). Returns true if a valid page table
+// entry was removed: the caller must flush the TLB and then free the pages
+// in freeq.
+static bool unmap_range(uint64_t start, uint64_t end) {
+  bool any = false;
+  vma_split(start);
+  vma_split(end);
+  int i = vma_lower(start);
+  int j = i;
+  while (j < nvma && vmas[j].start < end) {
+    struct clear_arg a = {.private = vmas[j].file == NULL};
+    pte_range(vmas[j].start, vmas[j].end, pte_clear, &a);
+    any |= a.any;
+    j++;
+  }
+  memmove(&vmas[i], &vmas[j], (size_t)(nvma - j) * sizeof(*vmas));
+  nvma -= j - i;
+  return any;
+}
+
+// Runs the flush code in the guest, then frees the pages in freeq. The
+// vCPU must be at EL1.
+static void guest_flush(struct gthread* t) {
+  if (t != NULL) {
+    uint64_t pc = reg(t->vcpu, HV_REG_PC);
+    CHECK(hv_vcpu_set_reg(t->vcpu, HV_REG_PC, STUB_VA + STUB_FLUSH));
+    for (;;) {
+      CHECK(hv_vcpu_run(t->vcpu));
+      if (t->ex->reason == HV_EXIT_REASON_EXCEPTION && ESR_EC(t->ex->exception.syndrome) == EC_HVC64 &&
+          (t->ex->exception.syndrome & 0xffff) == HVC_FLUSHED) {
+        break;
+      }
+      if (t->ex->reason != HV_EXIT_REASON_CANCELED && t->ex->reason != HV_EXIT_REASON_VTIMER_ACTIVATED) {
+        die("unexpected exit in the flush code");
+      }
+    }
+    CHECK(hv_vcpu_set_reg(t->vcpu, HV_REG_PC, pc));
+    atomic_fetch_add(&flushes, 1);
+  }
+  for (size_t i = 0; i < freeq_n; i++) page_free(freeq[i]);
+  freeq_n = 0;
+}
+
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
+
+// Gives the page at va to the program, if an access of the given type is
+// permitted. Returns 0, or the code of the SIGSEGV. *stale is set if the
+// page table entry was valid before: a TLB has an old entry.
+static int handle_fault(uint64_t va, bool write, bool exec, bool* stale) {
+  int ret = 0;
+  pthread_mutex_lock(&mm_mu);
+  int i = va < TASK_SIZE ? vma_lower(va) : nvma;
+  if (i == nvma || vmas[i].start > va) {
+    ret = SEGV_MAPERR;
+  } else if (!(vmas[i].prot & (exec ? 4 : write ? 2 : 3))) {
+    ret = SEGV_ACCERR;
+  } else {
+    struct vma* v = &vmas[i];
+    uint64_t* pte = pte_get(va, true);
+    if ((*pte & 1) && stale) *stale = true;
+    if (*pte == 0) {
+      uint64_t page = v->file ? memfile_page(v->file, (v->off + (va & ~(PAGE - 1)) - v->start) / PAGE, true)
+                              : page_alloc();
+      *pte = page | pte_attrs(v->prot);
+      atomic_fetch_add(&demand_faults, 1);
+    } else if (!(*pte & 1)) {
+      *pte = (*pte & PTE_ADDR) | pte_attrs(v->prot);
+    }
+  }
+  pthread_mutex_unlock(&mm_mu);
+  return ret;
+}
+
+// ---- Access to the memory of the program from the host.
+
+// Returns the host address of va, for an access to the end of its page.
+// Returns NULL if the program has no such access.
+static uint8_t* uptr(uint64_t va, bool write) {
+  for (int try = 0; try < 2; try++) {
+    uint64_t* pte = va < TASK_SIZE ? pte_get(va, false) : NULL;
+    if (pte) {
+      uint64_t e = *pte;
+      if ((e & 1) && !(write && (e & PTE_RO))) return ram + (e & PTE_ADDR) + (va & (PAGE - 1));
+    }
+    if (handle_fault(va, write, false, NULL) != 0) return NULL;
+  }
+  return NULL;
+}
+
+static bool copy_out(uint64_t va, const void* src, size_t n) {
+  const uint8_t* s = src;
+  while (n > 0) {
+    size_t chunk = PAGE - (va & (PAGE - 1));
+    if (chunk > n) chunk = n;
+    uint8_t* p = uptr(va, true);
+    if (!p) return false;
+    memcpy(p, s, chunk);
+    va += chunk, s += chunk, n -= chunk;
+  }
+  return true;
+}
+
+static bool copy_in(uint64_t va, void* dst, size_t n) {
+  uint8_t* d = dst;
+  while (n > 0) {
+    size_t chunk = PAGE - (va & (PAGE - 1));
+    if (chunk > n) chunk = n;
+    uint8_t* p = uptr(va, false);
+    if (!p) return false;
+    memcpy(d, p, chunk);
+    va += chunk, d += chunk, n -= chunk;
+  }
+  return true;
+}
+
+static bool str_in(uint64_t va, char* dst, size_t max) {
+  for (size_t i = 0; i < max; i++) {
+    uint8_t* p = uptr(va + i, false);
+    if (!p) return false;
+    dst[i] = (char)*p;
+    if (!*p) return true;
+  }
+  return false;
+}
+
+#define MAX_IOV 64
+
+// Makes host I/O vectors for [va, va+n). Returns the count, or -1. *got is
+// the number of bytes that the vectors have.
+static int uiov(uint64_t va, size_t n, bool write, struct iovec* iov, size_t* got) {
+  int cnt = 0;
+  *got = 0;
+  while (n > 0) {
+    size_t chunk = PAGE - (va & (PAGE - 1));
+    if (chunk > n) chunk = n;
+    uint8_t* p = uptr(va, write);
+    if (!p) return cnt > 0 ? cnt : -1;
+    if (cnt > 0 && (uint8_t*)iov[cnt - 1].iov_base + iov[cnt - 1].iov_len == p) {
+      iov[cnt - 1].iov_len += chunk;
+    } else {
+      if (cnt == MAX_IOV) break;
+      iov[cnt].iov_base = p;
+      iov[cnt].iov_len = chunk;
+      cnt++;
+    }
+    va += chunk, n -= chunk, *got += chunk;
+  }
+  return cnt;
+}
+
+// ---- mmap and others.
+
+#define L_MAP_SHARED 0x01
+#define L_MAP_FIXED 0x10
+#define L_MAP_ANONYMOUS 0x20
+#define L_MAP_FIXED_NOREPLACE 0x100000
+
+static uint64_t round_up(uint64_t x) { return (x + PAGE - 1) & ~(PAGE - 1); }
+
+// Adds an area. The caller has mm_mu.
+static void map_region(uint64_t start, uint64_t end, int prot, struct memfile* file, uint64_t off) {
+  struct vma v = {.start = start, .end = end, .prot = prot, .file = file, .off = off};
+  vma_insert(vma_lower(start), v);
+}
+
+// Finds a free range of len bytes. The caller has mm_mu.
+static uint64_t find_range(uint64_t hint, uint64_t len) {
+  hint &= ~(PAGE - 1);
+  if (hint >= 0x10000 && hint + len <= TASK_SIZE && range_free(hint, hint + len)) return hint;
+  uint64_t cand = mmap_next - len;
+  for (;;) {
+    if (cand < (1ULL << 32)) return 0;
+    int i = vma_lower(cand);
+    if (i == nvma || vmas[i].start >= cand + len) break;
+    cand = vmas[i].start - len;
+  }
+  mmap_next = cand;
+  return cand;
+}
+
+static struct memfile* fd_memfile(int fd);
+static int fd_host(int fd);
+
+static int64_t do_mmap(struct gthread* t, uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off) {
+  bool fixed = flags & (L_MAP_FIXED | L_MAP_FIXED_NOREPLACE);
+  if (len == 0) return -L_EINVAL;
+  if (fixed) {
+    if (addr + len > TASK_SIZE || addr + len < addr) return -L_ENOMEM;
+    if (addr & (PAGE - 1)) return -L_EINVAL;
+  }
+  len = round_up(len);
+  struct memfile* file = NULL;
+  int host = -1;
+  if (!(flags & L_MAP_ANONYMOUS)) {
+    if (off & (PAGE - 1)) return -L_EINVAL;
+    file = fd_memfile(fd);
+    host = fd_host(fd);
+    if (!file && host < 0) return -L_EBADF;
+    // A shared mapping of a host file needs memory that the host and the
+    // guest share. The probe does not have it.
+    if (!file && (flags & L_MAP_SHARED) && (prot & 2)) return -L_ENODEV;
+  }
+  int64_t ret;
+  bool flush = false;
+  pthread_mutex_lock(&mm_mu);
+  if (fixed) {
+    if ((flags & L_MAP_FIXED_NOREPLACE) && !range_free(addr, addr + len)) {
+      pthread_mutex_unlock(&mm_mu);
+      return -L_EEXIST;
+    }
+    flush = unmap_range(addr, addr + len);
+  } else {
+    addr = find_range(addr, len);
+  }
+  if (addr == 0) {
+    ret = -L_ENOMEM;
+  } else {
+    map_region(addr, addr + len, prot, file, off);
+    ret = (int64_t)addr;
+  }
+  if (flush) guest_flush(t);
+  else guest_flush(NULL);
+  pthread_mutex_unlock(&mm_mu);
+  if (ret > 0 && host >= 0) {
+    // A private mapping of a host file: a copy of the content.
+    for (uint64_t o = 0; o < len; o += PAGE) {
+      uint8_t* p = NULL;
+      bool stale;
+      pthread_mutex_lock(&mm_mu);
+      uint64_t* pte = pte_get(addr + o, true);
+      if (*pte == 0) *pte = page_alloc() | pte_attrs(prot);
+      p = ram + (*pte & PTE_ADDR);
+      pthread_mutex_unlock(&mm_mu);
+      (void)stale;
+      if (pread(host, p, PAGE, (off_t)(off + o)) <= 0) break;
+    }
+  }
+  return ret;
+}
+
+static int64_t do_munmap(struct gthread* t, uint64_t addr, uint64_t len) {
+  if ((addr & (PAGE - 1)) || len == 0 || addr + len > TASK_SIZE) return -L_EINVAL;
+  pthread_mutex_lock(&mm_mu);
+  bool flush = unmap_range(addr, addr + round_up(len));
+  guest_flush(flush ? t : NULL);
+  pthread_mutex_unlock(&mm_mu);
+  return 0;
+}
+
+static void pte_protect(uint64_t* pte, void* arg) {
+  int prot = *(int*)arg;
+  *pte = (*pte & PTE_ADDR) | (prot ? pte_attrs(prot) : PTE_KEPT);
+}
+
+static int64_t do_mprotect(struct gthread* t, uint64_t addr, uint64_t len, int prot) {
+  if ((addr & (PAGE - 1)) || addr + len > TASK_SIZE) return -L_EINVAL;
+  uint64_t end = addr + round_up(len);
+  pthread_mutex_lock(&mm_mu);
+  vma_split(addr);
+  vma_split(end);
+  for (int i = vma_lower(addr); i < nvma && vmas[i].start < end; i++) {
+    vmas[i].prot = prot;
+    pte_range(vmas[i].start, vmas[i].end, pte_protect, &prot);
+  }
+  guest_flush(t);
+  pthread_mutex_unlock(&mm_mu);
+  return 0;
+}
+
+// MADV_DONTNEED: the next access gets a zero page (private memory) or the
+// page of the file.
+static int64_t do_dontneed(struct gthread* t, uint64_t addr, uint64_t len) {
+  if (addr & (PAGE - 1)) return -L_EINVAL;
+  uint64_t end = addr + round_up(len);
+  bool flush = false;
+  pthread_mutex_lock(&mm_mu);
+  for (int i = vma_lower(addr); i < nvma && vmas[i].start < end; i++) {
+    struct clear_arg a = {.private = vmas[i].file == NULL};
+    pte_range(vmas[i].start > addr ? vmas[i].start : addr, vmas[i].end < end ? vmas[i].end : end, pte_clear, &a);
+    flush |= a.any;
+  }
+  guest_flush(flush ? t : NULL);
+  pthread_mutex_unlock(&mm_mu);
+  return 0;
+}
+
+// ---- File descriptors.
+
+enum fd_kind { FD_FREE, FD_HOST, FD_EVENT, FD_EPOLL, FD_MEMFD };
+struct gfd {
+  enum fd_kind kind;
+  int host;
+  struct memfile* file;
+  uint64_t pos;
+};
+#define MAX_FDS 1024
+static pthread_mutex_t fd_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct gfd fds[MAX_FDS];
+
+static int fd_new(enum fd_kind kind, int host, struct memfile* file, int min) {
+  pthread_mutex_lock(&fd_mu);
+  int fd = -L_EMFILE;
+  for (int i = min; i < MAX_FDS; i++) {
+    if (fds[i].kind == FD_FREE) {
+      fds[i] = (struct gfd){.kind = kind, .host = host, .file = file};
+      fd = i;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&fd_mu);
+  return fd;
+}
+
+static struct gfd* fd_get(int fd) {
+  if (fd < 0 || fd >= MAX_FDS || fds[fd].kind == FD_FREE) return NULL;
+  return &fds[fd];
+}
+
+static struct memfile* fd_memfile(int fd) {
+  struct gfd* f = fd_get(fd);
+  return f && f->kind == FD_MEMFD ? f->file : NULL;
+}
+
+static int fd_host(int fd) {
+  struct gfd* f = fd_get(fd);
+  return f && f->kind == FD_HOST ? f->host : -1;
+}
+
+// Returns the host flags for Linux arm64 open flags.
+static int open_flags(uint64_t l) {
+  int h = (int)(l & 3);
+  if (l & 0100) h |= O_CREAT;
+  if (l & 0200) h |= O_EXCL;
+  if (l & 0400) h |= O_NOCTTY;
+  if (l & 01000) h |= O_TRUNC;
+  if (l & 02000) h |= O_APPEND;
+  if (l & 04000) h |= O_NONBLOCK;
+  if (l & 040000) h |= O_DIRECTORY;
+  if (l & 0100000) h |= O_NOFOLLOW;
+  return h | O_CLOEXEC;
+}
+
+struct l_stat {
+  uint64_t dev, ino;
+  uint32_t mode, nlink, uid, gid;
+  uint64_t rdev, pad1;
+  int64_t size;
+  int32_t blksize, pad2;
+  int64_t blocks;
+  struct l_timespec atime, mtime, ctime;
+  uint32_t unused[2];
+};
+_Static_assert(sizeof(struct l_stat) == 128, "struct stat of Linux on arm64");
+
+static void stat_to_linux(const struct stat* st, struct l_stat* l) {
+  memset(l, 0, sizeof(*l));
+  l->dev = (uint64_t)st->st_dev;
+  l->ino = st->st_ino;
+  l->mode = st->st_mode;
+  l->nlink = st->st_nlink;
+  l->uid = st->st_uid;
+  l->gid = st->st_gid;
+  l->rdev = (uint64_t)st->st_rdev;
+  l->size = st->st_size;
+  l->blksize = st->st_blksize;
+  l->blocks = st->st_blocks;
+  l->atime = (struct l_timespec){st->st_atimespec.tv_sec, st->st_atimespec.tv_nsec};
+  l->mtime = (struct l_timespec){st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec};
+  l->ctime = (struct l_timespec){st->st_ctimespec.tv_sec, st->st_ctimespec.tv_nsec};
+}
+
+// Reads or writes a memory file.
+static int64_t memfile_io(struct memfile* f, uint64_t va, uint64_t n, uint64_t off, bool write) {
+  uint64_t done = 0;
+  if (!write) {
+    if (off >= f->size) return 0;
+    if (n > f->size - off) n = f->size - off;
+  }
+  while (done < n) {
+    uint64_t chunk = PAGE - ((off + done) & (PAGE - 1));
+    if (chunk > n - done) chunk = n - done;
+    pthread_mutex_lock(&mm_mu);
+    uint64_t page = memfile_page(f, (off + done) / PAGE, true);
+    pthread_mutex_unlock(&mm_mu);
+    uint8_t* p = ram + page + ((off + done) & (PAGE - 1));
+    bool ok = write ? copy_in(va + done, p, chunk) : copy_out(va + done, p, chunk);
+    if (!ok) return done ? (int64_t)done : -L_EFAULT;
+    done += chunk;
+  }
+  if (write && off + done > f->size) f->size = off + done;
+  return (int64_t)done;
+}
+
+// ---- futex. The key is the host address of the word, so that two
+// mappings of one page have one key.
+
+struct waiter {
+  uint8_t* key;
+  struct gthread* t;
+  pthread_cond_t cond;
+  bool woken;
+  struct waiter* next;
+};
+static pthread_mutex_t futex_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct waiter* waiters;
+
+static int64_t futex_wait(struct gthread* t, uint64_t addr, uint32_t val, uint64_t timeout) {
+  uint8_t* key = uptr(addr, false);
+  struct l_timespec ts = {0, 0};
+  if (!key || (addr & 3) || (timeout && !copy_in(timeout, &ts, sizeof(ts)))) return -L_EFAULT;
+  struct waiter w = {.key = key, .t = t, .woken = false};
+  pthread_cond_init(&w.cond, NULL);
+  int64_t ret = -L_EINTR;
+  pthread_mutex_lock(&futex_mu);
+  if (atomic_load((_Atomic uint32_t*)key) != val) {
+    pthread_mutex_unlock(&futex_mu);
+    return -L_EAGAIN;
+  }
+  w.next = waiters;
+  waiters = &w;
+  if (timeout != 0) {
+    struct timespec rel = {.tv_sec = ts.sec, .tv_nsec = ts.nsec};
+    while (!w.woken && !sig_ready(t)) {
+      if (pthread_cond_timedwait_relative_np(&w.cond, &futex_mu, &rel) == ETIMEDOUT) {
+        ret = -L_ETIMEDOUT;
+        break;
+      }
+    }
+  } else {
+    while (!w.woken && !sig_ready(t)) pthread_cond_wait(&w.cond, &futex_mu);
+  }
+  if (w.woken) {
+    ret = 0;
+  } else {
+    for (struct waiter** p = &waiters; *p; p = &(*p)->next) {
+      if (*p == &w) {
+        *p = w.next;
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&futex_mu);
+  pthread_cond_destroy(&w.cond);
+  return ret;
+}
+
+static int64_t futex_wake(uint64_t addr, uint32_t n) {
+  uint8_t* key = uptr(addr, false);
+  if (!key) return -L_EFAULT;
+  int64_t woke = 0;
+  pthread_mutex_lock(&futex_mu);
+  struct waiter** p = &waiters;
+  while (*p && (uint32_t)woke < n) {
+    struct waiter* w = *p;
+    if (w->key == key) {
+      *p = w->next;
+      w->woken = true;
+      pthread_cond_signal(&w->cond);
+      woke++;
+    } else {
+      p = &w->next;
+    }
+  }
+  pthread_mutex_unlock(&futex_mu);
+  return woke;
+}
+
+// ---- epoll with one eventfd. The Go runtime waits in epoll_pwait for
+// timers, and writes to the eventfd to stop the wait.
+
+static pthread_mutex_t ep_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ep_cond = PTHREAD_COND_INITIALIZER;
+static bool ep_pending;
+static uint64_t ep_data;
+
+struct l_epoll_event {
+  uint32_t events;
+  uint32_t pad;
+  uint64_t data;
+};
+
+static int64_t epoll_wait_event(struct gthread* t, uint64_t events, int64_t timeout_ms) {
+  int64_t n = 0;
+  pthread_mutex_lock(&ep_mu);
+  if (!ep_pending && timeout_ms != 0 && !sig_ready(t)) {
+    if (timeout_ms < 0) {
+      while (!ep_pending && !sig_ready(t)) pthread_cond_wait(&ep_cond, &ep_mu);
+    } else {
+      struct timespec rel = {.tv_sec = timeout_ms / 1000, .tv_nsec = (timeout_ms % 1000) * 1000000};
+      pthread_cond_timedwait_relative_np(&ep_cond, &ep_mu, &rel);
+    }
+  }
+  struct l_epoll_event e = {.events = 1 /* EPOLLIN */, .data = ep_data};
+  if (ep_pending) {
+    n = copy_out(events, &e, sizeof(e)) ? 1 : -L_EFAULT;
+  } else if (sig_ready(t)) {
+    n = -L_EINTR;
+  }
+  pthread_mutex_unlock(&ep_mu);
+  return n;
+}
+
+static void event_set(bool pending) {
+  pthread_mutex_lock(&ep_mu);
+  ep_pending = pending;
+  if (pending) pthread_cond_broadcast(&ep_cond);
+  pthread_mutex_unlock(&ep_mu);
+}
+
+// ---- Signals.
+//
+// A signal for a thread is a bit in pending. The thread gets it at its next
+// exit: post_signal makes the vCPU exit, and stops a wait in the host. To
+// start a handler, the host writes the Linux signal frame to the stack of
+// the thread and changes the registers of the vCPU. rt_sigreturn loads the
+// registers from the frame.
+
+#define L_SIGILL 4
+#define L_SIGTRAP 5
+#define L_SIGBUS 7
+#define L_SIGSEGV 11
+#define L_SIGCHLD 17
+#define L_SIGURG 23
+#define L_SIGWINCH 28
+#define L_SA_NODEFER 0x40000000ULL
+#define L_SA_ONSTACK 0x08000000ULL
+#define L_SA_RESTORER 0x04000000ULL
+#define L_SS_DISABLE 2
+
+struct l_sigaction {
+  uint64_t handler, flags, restorer, mask;
+};
+static pthread_mutex_t sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct l_sigaction sigactions[65];
+static _Atomic uint64_t signals_sent, signals_delivered, faults_delivered;
+
+struct l_stack {
+  uint64_t sp;
+  uint32_t flags, pad;
+  uint64_t size;
+};
+
+// The frame that a handler gets: struct rt_sigframe of Linux on arm64.
+struct l_sigframe {
+  struct {
+    int32_t signo, err, code, pad;
+    uint64_t addr;  // Or the PID and UID of the sender.
+    uint8_t rest[104];
+  } info;
+  struct {
+    uint64_t flags, link;
+    struct l_stack stack;
+    uint64_t sigmask;
+    uint8_t unused[120];
+    uint64_t pad;
+    // struct sigcontext.
+    uint64_t fault_address;
+    uint64_t regs[31];
+    uint64_t sp, pc, pstate;
+    uint64_t pad2;
+    // struct fpsimd_context, in the reserved space.
+    struct {
+      uint32_t magic, size, fpsr, fpcr;
+      hv_simd_fp_uchar16_t vregs[32];
+    } fp;
+    uint8_t reserved[4096 - 528];
+  } uc;
+};
+_Static_assert(offsetof(struct l_sigframe, uc) == 128, "siginfo size");
+_Static_assert(offsetof(struct l_sigframe, uc.fault_address) == 128 + 176, "ucontext layout");
+_Static_assert(offsetof(struct l_sigframe, uc.fp) == 128 + 176 + 288, "sigcontext layout");
+#define FPSIMD_MAGIC 0x46508001
+// The part of the frame that has data.
+#define FRAME_USED (offsetof(struct l_sigframe, uc.reserved) + 16)
+
+static void post_signal(struct gthread* target, int sig) {
+  atomic_fetch_add(&signals_sent, 1);
+  atomic_fetch_or(&target->pending, 1ULL << (sig - 1));
+  hv_vcpu_t v = target->vcpu;
+  hv_vcpus_exit(&v, 1);
+  // Stop a wait of the thread.
+  pthread_mutex_lock(&futex_mu);
+  for (struct waiter* w = waiters; w; w = w->next) {
+    if (w->t == target) pthread_cond_signal(&w->cond);
+  }
+  pthread_mutex_unlock(&futex_mu);
+  pthread_mutex_lock(&ep_mu);
+  pthread_cond_broadcast(&ep_cond);
+  pthread_mutex_unlock(&ep_mu);
+  pthread_kill(target->pthread, SIGUSR1);
+}
+
+// Gets the state of the program at the last exit. Returns false if the
+// vCPU is before the HVC of a vector, where a handler cannot start.
+static bool interrupted_state(hv_vcpu_t vcpu, uint64_t* pc, uint64_t* cpsr) {
+  uint64_t at;
+  CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &at));
+  if (at - SYS_VA < 0x800) {
+    if ((at & 0x7f) != 4) return false;
+    // At the ERET of a vector: the state is in ELR_EL1 and SPSR_EL1.
+    CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, pc));
+    CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, cpsr));
+    return true;
+  }
+  *pc = at;
+  CHECK(hv_vcpu_get_reg(vcpu, HV_REG_CPSR, cpsr));
+  return true;
+}
+
+// Starts the handler of sig in thread t. pc and cpsr are the state to
+// return to. Returns false if the signal has no handler and is ignored.
+static bool deliver(struct gthread* t, int sig, int code, uint64_t addr, uint64_t pc, uint64_t cpsr, bool sync) {
+  hv_vcpu_t vcpu = t->vcpu;
+  pthread_mutex_lock(&sig_mu);
+  struct l_sigaction act = sigactions[sig];
+  pthread_mutex_unlock(&sig_mu);
+  if (act.handler == 1 || (act.handler == 0 && (sig == L_SIGURG || sig == L_SIGCHLD || sig == L_SIGWINCH))) {
+    if (!sync) return false;
+    act.handler = 0;
+  }
+  uint64_t sp = sysreg(vcpu, HV_SYS_REG_SP_EL1);
+  uint64_t top = sp;
+  if ((act.flags & L_SA_ONSTACK) && t->alt_size != 0 && !(t->alt_flags & L_SS_DISABLE) &&
+      !(sp > t->alt_sp && sp <= t->alt_sp + t->alt_size)) {
+    top = t->alt_sp + t->alt_size;
+  }
+  uint64_t frame = (top - sizeof(struct l_sigframe)) & ~0xfULL;
+  static _Thread_local struct l_sigframe f;
+  memset(&f, 0, FRAME_USED);
+  f.info.signo = sig;
+  f.info.code = code;
+  f.info.addr = sync ? addr : 1;  // Sender: PID 1, UID 0.
+  f.uc.stack.sp = t->alt_sp;
+  f.uc.stack.flags = t->alt_flags;
+  f.uc.stack.size = t->alt_size;
+  f.uc.sigmask = t->mask;
+  f.uc.fault_address = sync ? addr : 0;
+  for (int i = 0; i < 31; i++) CHECK(hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), &f.uc.regs[i]));
+  f.uc.sp = sp;
+  f.uc.pc = pc;
+  f.uc.pstate = cpsr;
+  f.uc.fp.magic = FPSIMD_MAGIC;
+  f.uc.fp.size = 528;
+  f.uc.fp.fpsr = (uint32_t)reg(vcpu, HV_REG_FPSR);
+  f.uc.fp.fpcr = (uint32_t)reg(vcpu, HV_REG_FPCR);
+  for (int i = 0; i < 32; i++) {
+    CHECK(hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + i), &f.uc.fp.vregs[i]));
+  }
+  if (act.handler == 0 || !copy_out(frame, &f, FRAME_USED)) {
+    fprintf(stderr, "thread %llu: signal %d and %s: code %d, address %#llx, PC %#llx, SP %#llx, LR %#llx\n",
+            (unsigned long long)t->tid, sig, act.handler ? "no stack for the frame" : "no handler", code,
+            (unsigned long long)addr, (unsigned long long)pc, (unsigned long long)sp,
+            (unsigned long long)f.uc.regs[30]);
+    print_stats();
+    exit(128 + sig);
+  }
+
+  t->mask |= act.mask;
+  if (!(act.flags & L_SA_NODEFER)) t->mask |= 1ULL << (sig - 1);
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)sig));
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X1, frame));
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X2, frame + offsetof(struct l_sigframe, uc)));
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X30, (act.flags & L_SA_RESTORER) ? act.restorer : STUB_VA + STUB_SIGRET));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, frame));
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, act.handler));
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, cpsr));
+  atomic_fetch_add(sync ? &faults_delivered : &signals_delivered, 1);
+  return true;
+}
+
+// Loads the state that the frame at SP has.
+static void sigreturn(struct gthread* t) {
+  hv_vcpu_t vcpu = t->vcpu;
+  static _Thread_local struct l_sigframe f;
+  if (!copy_in(sysreg(vcpu, HV_SYS_REG_SP_EL1), &f, FRAME_USED)) die("rt_sigreturn: no frame");
+  t->mask = f.uc.sigmask;
+  for (int i = 0; i < 31; i++) CHECK(hv_vcpu_set_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), f.uc.regs[i]));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, f.uc.sp));
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, f.uc.pc));
+  // The program can change the flags only.
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, (f.uc.pstate & 0xf0000000ULL) | 0x3c5));
+  if (f.uc.fp.magic == FPSIMD_MAGIC) {
+    CHECK(hv_vcpu_set_reg(vcpu, HV_REG_FPSR, f.uc.fp.fpsr));
+    CHECK(hv_vcpu_set_reg(vcpu, HV_REG_FPCR, f.uc.fp.fpcr));
+    for (int i = 0; i < 32; i++) {
+      CHECK(hv_vcpu_set_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + i), f.uc.fp.vregs[i]));
+    }
+  }
+}
+
+// Starts the handler of a pending signal, if the thread can get one now.
+static void deliver_pending(struct gthread* t) {
+  for (;;) {
+    uint64_t ready = atomic_load(&t->pending) & ~t->mask;
+    if (ready == 0) return;
+    uint64_t pc, cpsr;
+    if (!interrupted_state(t->vcpu, &pc, &cpsr)) return;
+    int sig = __builtin_ctzll(ready) + 1;
+    atomic_fetch_and(&t->pending, ~(1ULL << (sig - 1)));
+    const int si_tkill = -6;
+    if (deliver(t, sig, si_tkill, 0, pc, cpsr, false)) return;
+  }
+}
+
+static void print_stats(void) {
+  fprintf(stderr, "\n# host: %llu exits, %llu threads, %llu MiB of guest RAM in use, %d areas\n",
+          (unsigned long long)exits_total, (unsigned long long)threads_made,
+          (unsigned long long)(pool_used * PAGE >> 20), nvma);
+  fprintf(stderr, "# memory: %llu pages given on the first access, %llu TLB flushes\n",
+          (unsigned long long)demand_faults, (unsigned long long)flushes);
+  fprintf(stderr, "# signals: %llu sent, %llu handlers started; %llu faults given to a handler\n",
+          (unsigned long long)signals_sent, (unsigned long long)signals_delivered,
+          (unsigned long long)faults_delivered);
+  fprintf(stderr, "# system calls (number: count):");
+  int kinds = 0;
+  for (int i = 0; i < MAX_SYSNO; i++) {
+    if (sys_count[i]) {
+      fprintf(stderr, " %d:%llu", i, (unsigned long long)sys_count[i]);
+      kinds++;
+    }
+  }
+  fprintf(stderr, "\n# %d different system calls\n# not implemented (returned ENOSYS):", kinds);
+  for (int i = 0; i < MAX_SYSNO; i++) {
+    if (sys_unknown[i]) fprintf(stderr, " %d:%llu", i, (unsigned long long)sys_unknown[i]);
+  }
+  fprintf(stderr, "\n");
+}
+
+// ---- System calls.
+
+#define PATH_LEN 1024
+
+// Reads or writes [va, va+n) on a host file. off < 0: at the file position.
+static int64_t host_io(int host, uint64_t va, uint64_t n, int64_t off, bool write) {
+  struct iovec iov[MAX_IOV];
+  size_t got;
+  if (n == 0) return 0;
+  // A write to the file reads the memory of the program.
+  int cnt = uiov(va, n, !write, iov, &got);
+  if (cnt < 0) return -L_EFAULT;
+  ssize_t r;
+  if (off < 0) r = write ? writev(host, iov, cnt) : readv(host, iov, cnt);
+  else r = write ? pwritev(host, iov, cnt, off) : preadv(host, iov, cnt, off);
+  return r < 0 ? lerr(errno) : r;
+}
+
+static int64_t do_rw(uint64_t nr, uint64_t a[6]) {
+  bool write = nr == L_write || nr == L_pwrite64;
+  bool at = nr == L_pread64 || nr == L_pwrite64;
+  struct gfd* f = fd_get((int)a[0]);
+  if (!f) return -L_EBADF;
+  switch (f->kind) {
+    case FD_HOST:
+      return host_io(f->host, a[1], a[2], at ? (int64_t)a[3] : -1, write);
+    case FD_EVENT: {
+      uint64_t one = 1;
+      event_set(write);
+      if (!write && !copy_out(a[1], &one, 8)) return -L_EFAULT;
+      return 8;
+    }
+    case FD_MEMFD: {
+      int64_t r = memfile_io(f->file, a[1], a[2], at ? a[3] : f->pos, write);
+      if (r > 0 && !at) f->pos += (uint64_t)r;
+      return r;
+    }
+    default:
+      return -L_EINVAL;
+  }
+}
+
+static int64_t do_open(uint64_t a[6]) {
+  char path[PATH_LEN];
+  if (!str_in(a[1], path, sizeof(path))) return -L_EFAULT;
+  // The host is not Linux: it has no /proc and no /sys.
+  if (strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0) return -L_ENOENT;
+  int dirfd = (int)a[0] == -100 ? AT_FDCWD : fd_host((int)a[0]);
+  int host = openat(dirfd, path, open_flags(a[2]), (mode_t)a[3]);
+  if (host < 0) return lerr(errno);
+  int fd = fd_new(FD_HOST, host, NULL, 0);
+  if (fd < 0) close(host);
+  return fd;
+}
+
+static int64_t do_stat(uint64_t nr, uint64_t a[6]) {
+  struct stat st;
+  struct l_stat l;
+  uint64_t out;
+  if (nr == L_fstat) {
+    struct gfd* f = fd_get((int)a[0]);
+    if (!f) return -L_EBADF;
+    out = a[1];
+    if (f->kind == FD_HOST) {
+      if (fstat(f->host, &st) != 0) return lerr(errno);
+    } else {
+      memset(&st, 0, sizeof(st));
+      st.st_mode = S_IFREG | 0600;
+      st.st_blksize = PAGE;
+      if (f->kind == FD_MEMFD) st.st_size = (off_t)f->file->size;
+    }
+  } else {
+    char path[PATH_LEN];
+    if (!str_in(a[1], path, sizeof(path))) return -L_EFAULT;
+    out = a[2];
+    const int l_at_empty_path = 0x1000, l_at_symlink_nofollow = 0x100;
+    if (path[0] == 0 && (a[3] & l_at_empty_path)) {
+      uint64_t b[6] = {a[0], a[2]};
+      return do_stat(L_fstat, b);
+    }
+    if (strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0) return -L_ENOENT;
+    int dirfd = (int)a[0] == -100 ? AT_FDCWD : fd_host((int)a[0]);
+    if (fstatat(dirfd, path, &st, (a[3] & l_at_symlink_nofollow) ? AT_SYMLINK_NOFOLLOW : 0) != 0) return lerr(errno);
+  }
+  stat_to_linux(&st, &l);
+  return copy_out(out, &l, sizeof(l)) ? 0 : -L_EFAULT;
+}
+
+static int64_t do_clock(uint64_t id, uint64_t out) {
+  struct timespec now;
+  // Linux clock IDs: 0 and 5 are the real time. The others count from the
+  // start.
+  clock_gettime(id == 0 || id == 5 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+  struct l_timespec ts = {now.tv_sec, now.tv_nsec};
+  return copy_out(out, &ts, sizeof(ts)) ? 0 : -L_EFAULT;
+}
+
+// Does system call nr of thread t. Returns the result for X0.
+static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
+  hv_vcpu_t vcpu = t->vcpu;
+  switch (nr) {
+    case L_read:
+    case L_write:
+    case L_pread64:
+    case L_pwrite64:
+      return do_rw(nr, a);
+    case L_writev:
+    case L_readv: {
+      int64_t total = 0;
+      for (uint64_t i = 0; i < a[2]; i++) {
+        uint64_t v[2];
+        if (!copy_in(a[1] + i * 16, v, 16)) return total ? total : -L_EFAULT;
+        uint64_t b[6] = {a[0], v[0], v[1]};
+        int64_t r = do_rw(nr == L_writev ? L_write : L_read, b);
+        if (r < 0) return total ? total : r;
+        total += r;
+        if ((uint64_t)r < v[1]) break;
+      }
+      return total;
+    }
+    case L_lseek: {
+      struct gfd* f = fd_get((int)a[0]);
+      if (!f) return -L_EBADF;
+      if (f->kind == FD_HOST) {
+        off_t r = lseek(f->host, (off_t)a[1], (int)a[2]);
+        return r < 0 ? lerr(errno) : r;
+      }
+      if (f->kind != FD_MEMFD) return -29;  // ESPIPE
+      f->pos = a[2] == 0 ? a[1] : a[2] == 1 ? f->pos + a[1] : f->file->size + a[1];
+      return (int64_t)f->pos;
+    }
+    case L_openat:
+      return do_open(a);
+    case L_fstat:
+    case L_newfstatat:
+      return do_stat(nr, a);
+    case L_faccessat:
+    case L_faccessat2: {
+      char path[PATH_LEN];
+      if (!str_in(a[1], path, sizeof(path))) return -L_EFAULT;
+      if (strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0) return -L_ENOENT;
+      return faccessat((int)a[0] == -100 ? AT_FDCWD : fd_host((int)a[0]), path, (int)a[2], 0) ? lerr(errno) : 0;
+    }
+    case L_readlinkat: {
+      char path[PATH_LEN];
+      if (!str_in(a[1], path, sizeof(path))) return -L_EFAULT;
+      if (strcmp(path, "/proc/self/exe") == 0) {
+        const char exe[] = "/runsc";
+        size_t n = sizeof(exe) - 1 < a[3] ? sizeof(exe) - 1 : a[3];
+        return copy_out(a[2], exe, n) ? (int64_t)n : -L_EFAULT;
+      }
+      return -L_ENOENT;
+    }
+    case L_getcwd: {
+      const char cwd[] = "/";
+      if (a[1] < sizeof(cwd)) return -L_ERANGE;
+      return copy_out(a[0], cwd, sizeof(cwd)) ? (int64_t)sizeof(cwd) : -L_EFAULT;
+    }
+    case L_close: {
+      pthread_mutex_lock(&fd_mu);
+      struct gfd* f = fd_get((int)a[0]);
+      int64_t r = -L_EBADF;
+      if (f) {
+        if (f->kind == FD_HOST && f->host > 2) close(f->host);
+        f->kind = FD_FREE;
+        r = 0;
+      }
+      pthread_mutex_unlock(&fd_mu);
+      return r;
+    }
+    case L_dup:
+    case L_dup3: {
+      struct gfd* f = fd_get((int)a[0]);
+      if (!f) return -L_EBADF;
+      struct gfd copy = *f;
+      if (copy.kind == FD_HOST) copy.host = dup(copy.host);
+      if (nr == L_dup) return fd_new(copy.kind, copy.host, copy.file, 0);
+      if (a[1] >= MAX_FDS) return -L_EBADF;
+      uint64_t b[6] = {a[1]};
+      do_syscall(t, L_close, b);
+      fds[a[1]] = copy;
+      return (int64_t)a[1];
+    }
+    case L_fcntl: {
+      struct gfd* f = fd_get((int)a[0]);
+      if (!f) return -L_EBADF;
+      const uint64_t f_dupfd = 0, f_getfl = 3, f_dupfd_cloexec = 1030;
+      if (a[1] == f_dupfd || a[1] == f_dupfd_cloexec) {
+        return fd_new(f->kind, f->kind == FD_HOST ? dup(f->host) : f->host, f->file, (int)a[2]);
+      }
+      if (a[1] == f_getfl) return 2;  // O_RDWR
+      return 0;
+    }
+    case L_ioctl:
+      return -L_ENOTTY;
+    case L_pipe2: {
+      int p[2];
+      if (pipe(p) != 0) return lerr(errno);
+      int32_t g[2] = {fd_new(FD_HOST, p[0], NULL, 0), fd_new(FD_HOST, p[1], NULL, 0)};
+      return copy_out(a[0], g, sizeof(g)) ? 0 : -L_EFAULT;
+    }
+    case L_epoll_create1:
+      return fd_new(FD_EPOLL, -1, NULL, 0);
+    case L_eventfd2:
+      return fd_new(FD_EVENT, -1, NULL, 0);
+    case L_epoll_ctl: {
+      struct gfd* f = fd_get((int)a[2]);
+      if (!f) return -L_EBADF;
+      // The probe can wait for the eventfd only. EPERM is the result for
+      // a file that epoll cannot wait for.
+      if (f->kind != FD_EVENT) return -L_EPERM;
+      struct l_epoll_event e;
+      if (a[3]) {
+        if (!copy_in(a[3], &e, sizeof(e))) return -L_EFAULT;
+        ep_data = e.data;
+      }
+      return 0;
+    }
+    case L_epoll_pwait:
+      return epoll_wait_event(t, a[1], (int32_t)a[3]);
+    case L_memfd_create: {
+      struct memfile* f = calloc(1, sizeof(*f));
+      return fd_new(FD_MEMFD, -1, f, 0);
+    }
+    case L_ftruncate: {
+      struct memfile* f = fd_memfile((int)a[0]);
+      if (!f) {
+        int host = fd_host((int)a[0]);
+        if (host < 0) return -L_EBADF;
+        return ftruncate(host, (off_t)a[1]) ? lerr(errno) : 0;
+      }
+      f->size = a[1];
+      return 0;
+    }
+    case L_fallocate: {
+      struct memfile* f = fd_memfile((int)a[0]);
+      if (!f) return -L_EBADF;
+      const uint64_t punch_hole = 2;
+      if (a[1] & punch_hole) {
+        // The pages stay in the file, with zero content.
+        pthread_mutex_lock(&mm_mu);
+        for (uint64_t o = round_up(a[2]); o + PAGE <= a[2] + a[3]; o += PAGE) {
+          uint64_t page = memfile_page(f, o / PAGE, false);
+          if (page) memset(ram + page, 0, PAGE);
+        }
+        pthread_mutex_unlock(&mm_mu);
+      } else if (a[2] + a[3] > f->size) {
+        f->size = a[2] + a[3];
+      }
+      return 0;
+    }
+    case L_mmap:
+      return do_mmap(t, a[0], a[1], (int)a[2], (int)a[3], (int)a[4], a[5]);
+    case L_munmap:
+      return do_munmap(t, a[0], a[1]);
+    case L_mprotect:
+      return do_mprotect(t, a[0], a[1], (int)a[2]);
+    case L_madvise: {
+      const uint64_t dontneed = 4, madv_free = 8;
+      if (a[2] == dontneed || a[2] == madv_free) return do_dontneed(t, a[0], a[1]);
+      return 0;
+    }
+    case L_brk:
+      return 0;
+    case L_rt_sigaction: {
+      if (a[0] < 1 || a[0] > 64) return -L_EINVAL;
+      struct l_sigaction new, old;
+      if (a[1] && !copy_in(a[1], &new, sizeof(new))) return -L_EFAULT;
+      pthread_mutex_lock(&sig_mu);
+      old = sigactions[a[0]];
+      if (a[1]) sigactions[a[0]] = new;
+      pthread_mutex_unlock(&sig_mu);
+      if (a[2] && !copy_out(a[2], &old, sizeof(old))) return -L_EFAULT;
+      return 0;
+    }
+    case L_rt_sigprocmask: {
+      uint64_t old = t->mask, set;
+      if (a[1]) {
+        if (!copy_in(a[1], &set, 8)) return -L_EFAULT;
+        if (a[0] == 0) t->mask |= set;
+        else if (a[0] == 1) t->mask &= ~set;
+        else t->mask = set;
+      }
+      if (a[2] && !copy_out(a[2], &old, 8)) return -L_EFAULT;
+      return 0;
+    }
+    case L_sigaltstack: {
+      struct l_stack o = {t->alt_sp, t->alt_size ? t->alt_flags : L_SS_DISABLE, 0, t->alt_size}, n;
+      if (a[0]) {
+        if (!copy_in(a[0], &n, sizeof(n))) return -L_EFAULT;
+        t->alt_sp = n.sp;
+        t->alt_flags = n.flags;
+        t->alt_size = (n.flags & L_SS_DISABLE) ? 0 : n.size;
+      }
+      if (a[1] && !copy_out(a[1], &o, sizeof(o))) return -L_EFAULT;
+      return 0;
+    }
+    case L_kill:
+    case L_tgkill: {
+      uint64_t tid = nr == L_kill ? t->tid : a[1];
+      int sig = (int)(nr == L_kill ? a[1] : a[2]);
+      if (sig < 0 || sig > 64) return -L_EINVAL;
+      pthread_mutex_lock(&threads_mu);
+      struct gthread* target = tid < MAX_THREADS ? threads[tid] : NULL;
+      if (target && sig != 0) post_signal(target, sig);
+      pthread_mutex_unlock(&threads_mu);
+      return target ? 0 : -L_ESRCH;
+    }
+    case L_getpid:
+      return 1;
+    case L_getppid:
+    case L_getuid:
+    case L_geteuid:
+    case L_getgid:
+    case L_getegid:
+    case L_setsid:
+    case L_umask:
+    case L_set_robust_list:
+    case L_setpriority:
+    case L_getpriority:
+    case L_chdir:
+      return 0;
+    case L_gettid:
+    case L_set_tid_address:
+      return (int64_t)t->tid;
+    case L_sched_yield:
+      sched_yield();
+      return 0;
+    case L_futex: {
+      int op = (int)a[1] & 0x7f;
+      if (op == 0) return futex_wait(t, a[0], (uint32_t)a[2], a[3]);
+      if (op == 1) return futex_wake(a[0], (uint32_t)a[2]);
+      return -L_ENOSYS;
+    }
+    case L_nanosleep: {
+      struct l_timespec ts;
+      if (!copy_in(a[0], &ts, sizeof(ts))) return -L_EFAULT;
+      struct timespec req = {.tv_sec = ts.sec, .tv_nsec = ts.nsec};
+      nanosleep(&req, NULL);
+      return 0;
+    }
+    case L_clock_gettime:
+      return do_clock(a[0], a[1]);
+    case L_clock_getres: {
+      struct l_timespec ts = {0, 1};
+      return !a[1] || copy_out(a[1], &ts, sizeof(ts)) ? 0 : -L_EFAULT;
+    }
+    case L_gettimeofday: {
+      struct timeval tv;
+      gettimeofday(&tv, NULL);
+      int64_t out[2] = {tv.tv_sec, tv.tv_usec};
+      return copy_out(a[0], out, sizeof(out)) ? 0 : -L_EFAULT;
+    }
+    case L_sched_getaffinity: {
+      // 4 CPUs.
+      uint64_t set = 0xf;
+      if (a[1] < 8) return -L_EINVAL;
+      return copy_out(a[2], &set, 8) ? 8 : -L_EFAULT;
+    }
+    case L_getrandom: {
+      uint8_t buf[256];
+      for (uint64_t done = 0; done < a[1];) {
+        size_t n = a[1] - done < sizeof(buf) ? a[1] - done : sizeof(buf);
+        arc4random_buf(buf, n);
+        if (!copy_out(a[0] + done, buf, n)) return -L_EFAULT;
+        done += n;
+      }
+      return (int64_t)a[1];
+    }
+    case L_uname: {
+      char u[6][65];
+      memset(u, 0, sizeof(u));
+      strcpy(u[0], "Linux");
+      strcpy(u[1], "el1linux");
+      strcpy(u[2], "6.12.0");
+      strcpy(u[3], "#1 SMP");
+      strcpy(u[4], "aarch64");
+      return copy_out(a[0], u, sizeof(u)) ? 0 : -L_EFAULT;
+    }
+    case L_getrlimit:
+    case L_prlimit64: {
+      uint64_t out = nr == L_getrlimit ? a[1] : a[3];
+      uint64_t res = nr == L_getrlimit ? a[0] : a[1];
+      const uint64_t rlimit_nofile = 7;
+      uint64_t lim[2] = {~0ULL, ~0ULL};
+      if (res == rlimit_nofile) lim[0] = lim[1] = MAX_FDS;
+      return !out || copy_out(out, lim, sizeof(lim)) ? 0 : -L_EFAULT;
+    }
+    case L_prctl: {
+      const uint64_t pr_set_name = 15, pr_set_no_new_privs = 38, pr_get_no_new_privs = 39, pr_set_dumpable = 4;
+      if (a[0] == pr_set_name || a[0] == pr_set_no_new_privs || a[0] == pr_set_dumpable) return 0;
+      if (a[0] == pr_get_no_new_privs) return 1;
+      return -L_EINVAL;
+    }
+    case L_clone: {
+      const uint64_t clone_vm = 0x100, clone_settls = 0x80000;
+      if (!(a[0] & clone_vm)) {
+        if (nr < MAX_SYSNO) atomic_fetch_add(&sys_unknown[nr], 1);
+        return -L_ENOSYS;  // fork
+      }
+      struct gthread* c = calloc(1, sizeof(*c));
+      c->mask = t->mask;
+      for (int i = 0; i < 31; i++) c->x[i] = reg(vcpu, (hv_reg_t)(HV_REG_X0 + i));
+      c->x[0] = 0;
+      c->pc = sysreg(vcpu, HV_SYS_REG_ELR_EL1);
+      c->cpsr = sysreg(vcpu, HV_SYS_REG_SPSR_EL1);
+      c->sp = a[1];
+      c->tpidr = (a[0] & clone_settls) ? a[3] : sysreg(vcpu, HV_SYS_REG_TPIDR_EL0);
+      c->tid = atomic_fetch_add(&threads_made, 1) + 1;
+      probe_spawn(thread_main, c);
+      return (int64_t)c->tid;
+    }
+    case L_exit_group:
+      print_stats();
+      exit((int)a[0]);
+    default:
+      if (nr < MAX_SYSNO) atomic_fetch_add(&sys_unknown[nr], 1);
+      return -L_ENOSYS;
+  }
+}
+
+static void vcpu_setup(hv_vcpu_t vcpu, struct gthread* t) {
+  probe_vcpu_reset(vcpu, t->pc);
+  // TTBR0: 48 bits. TTBR1: 36 bits. 4 KiB granules, 36-bit IPA.
+  const uint64_t tcr = 16ULL | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |
+                       (28ULL << 16) | (1ULL << 24) | (1ULL << 26) | (3ULL << 28) | (2ULL << 30) |
+                       (1ULL << 32);
+  extern uint64_t sys_root;
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TCR_EL1, tcr));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, pt_root));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR1_EL1, sys_root));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, SYS_VA));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, t->sp));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, t->tpidr));
+  for (int i = 0; i < 31; i++) {
+    CHECK(hv_vcpu_set_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), t->x[i]));
+  }
+  CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, t->cpsr));
+}
+uint64_t sys_root;
+
+static void* thread_main(void* arg) {
+  struct gthread* t = arg;
+  hv_vcpu_t vcpu;
+  hv_vcpu_exit_t* ex;
+  CHECK(hv_vcpu_create(&vcpu, &ex, NULL));
+  vcpu_setup(vcpu, t);
+  t->vcpu = vcpu;
+  t->ex = ex;
+  t->pthread = pthread_self();
+  pthread_mutex_lock(&threads_mu);
+  if (t->tid < MAX_THREADS) threads[t->tid] = t;
+  pthread_mutex_unlock(&threads_mu);
+  for (;;) {
+    if (atomic_load(&t->pending) != 0) deliver_pending(t);
+    CHECK(hv_vcpu_run(vcpu));
+    atomic_fetch_add(&exits_total, 1);
+    if (ex->reason == HV_EXIT_REASON_VTIMER_ACTIVATED || ex->reason == HV_EXIT_REASON_CANCELED) {
+      continue;
+    }
+    uint64_t esr = ex->exception.syndrome;
+    uint64_t esr1 = sysreg(vcpu, HV_SYS_REG_ESR_EL1);
+    uint64_t ec = ESR_EC(esr1);
+    // Vector 4: a synchronous exception from EL1 with SP_EL1.
+    if (ex->reason != HV_EXIT_REASON_EXCEPTION || ESR_EC(esr) != EC_HVC64 || (esr & 0xffff) != 0x104) {
+      fprintf(stderr,
+              "thread %llu: unexpected exit: reason %u, syndrome %#llx, VA %#llx, IPA %#llx, PC %#llx; "
+              "ESR_EL1 %#llx, ELR_EL1 %#llx, FAR_EL1 %#llx, SP_EL1 %#llx\n",
+              (unsigned long long)t->tid, ex->reason, (unsigned long long)esr,
+              (unsigned long long)ex->exception.virtual_address,
+              (unsigned long long)ex->exception.physical_address,
+              (unsigned long long)reg(vcpu, HV_REG_PC), (unsigned long long)esr1,
+              (unsigned long long)sysreg(vcpu, HV_SYS_REG_ELR_EL1),
+              (unsigned long long)sysreg(vcpu, HV_SYS_REG_FAR_EL1),
+              (unsigned long long)sysreg(vcpu, HV_SYS_REG_SP_EL1));
+      print_stats();
+      exit(3);
+    }
+    if (ec == 0x25 || ec == 0x21) {
+      // A page fault of the program.
+      uint64_t far = sysreg(vcpu, HV_SYS_REG_FAR_EL1);
+      bool stale = false;
+      int code = handle_fault(far, ec == 0x25 && (esr1 & (1 << 6)), ec == 0x21, &stale);
+      if (code == 0) {
+        if (stale) {
+          pthread_mutex_lock(&mm_mu);
+          guest_flush(t);
+          pthread_mutex_unlock(&mm_mu);
+        }
+        continue;  // The ERET of the vector does the access again.
+      }
+      deliver(t, L_SIGSEGV, code, far, sysreg(vcpu, HV_SYS_REG_ELR_EL1), sysreg(vcpu, HV_SYS_REG_SPSR_EL1), true);
+      continue;
+    }
+    if (ec != 0x15) {
+      // An exception of the program that is not a system call.
+      int sig = ec == 0x3c ? L_SIGTRAP : ec == 0x22 || ec == 0x26 ? L_SIGBUS : L_SIGILL;
+      deliver(t, sig, 1, sysreg(vcpu, HV_SYS_REG_FAR_EL1), sysreg(vcpu, HV_SYS_REG_ELR_EL1),
+              sysreg(vcpu, HV_SYS_REG_SPSR_EL1), true);
+      continue;
+    }
+    uint64_t nr = reg(vcpu, HV_REG_X8);
+    uint64_t a[6];
+    for (int i = 0; i < 6; i++) a[i] = reg(vcpu, (hv_reg_t)(HV_REG_X0 + i));
+    if (nr < MAX_SYSNO) atomic_fetch_add(&sys_count[nr], 1);
+    if (nr == L_exit) {
+      if (trace) fprintf(stderr, "[%llu] exit\n", (unsigned long long)t->tid);
+      pthread_mutex_lock(&threads_mu);
+      if (t->tid < MAX_THREADS) threads[t->tid] = NULL;
+      pthread_mutex_unlock(&threads_mu);
+      CHECK(hv_vcpu_destroy(vcpu));
+      return NULL;
+    }
+    if (nr == L_rt_sigreturn) {
+      sigreturn(t);
+      continue;
+    }
+    int64_t ret = do_syscall(t, nr, a);
+    if (trace) {
+      fprintf(stderr, "[%llu] syscall %llu(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx) = %lld\n",
+              (unsigned long long)t->tid, (unsigned long long)nr, (unsigned long long)a[0],
+              (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3],
+              (unsigned long long)a[4], (unsigned long long)a[5], (long long)ret);
+    }
+    CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)ret));
+    // The vCPU continues at the ERET after the HVC.
+  }
+}
+
+// ---- ELF.
+
+struct elf_hdr {
+  uint8_t ident[16];
+  uint16_t type, machine;
+  uint32_t version;
+  uint64_t entry, phoff, shoff;
+  uint32_t flags;
+  uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+struct elf_phdr {
+  uint32_t type, flags;
+  uint64_t offset, vaddr, paddr, filesz, memsz, align;
+};
+
+static uint64_t load_elf(const char* path) {
+  int fd = open(path, O_RDONLY);
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0) {
+    perror(path);
+    exit(1);
+  }
+  uint8_t* f = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (f == MAP_FAILED) {
+    perror("mmap ELF");
+    exit(1);
+  }
+  struct elf_hdr* h = (struct elf_hdr*)f;
+  if (memcmp(h->ident, "\x7f" "ELF", 4) != 0 || h->machine != 183 || h->type != 2) {
+    fprintf(stderr, "%s: not a static arm64 ELF executable\n", path);
+    exit(1);
+  }
+  for (int i = 0; i < h->phnum; i++) {
+    struct elf_phdr* p = (struct elf_phdr*)(f + h->phoff + (uint64_t)i * h->phentsize);
+    if (p->type != 1) continue;
+    // ELF flags: 1 execute, 2 write, 4 read.
+    int prot = (p->flags & 4 ? 1 : 0) | (p->flags & 2 ? 2 : 0) | (p->flags & 1 ? 4 : 0);
+    uint64_t start = p->vaddr & ~(PAGE - 1), end = round_up(p->vaddr + p->memsz);
+    map_region(start, end, 3, NULL, 0);
+    if (!copy_out(p->vaddr, f + p->offset, p->filesz)) die("cannot load a segment");
+    do_mprotect(NULL, start, end - start, prot);
+    if (trace) fprintf(stderr, "# segment %#llx-%#llx, access %d\n", (unsigned long long)start, (unsigned long long)end, prot);
+  }
+  uint64_t entry = h->entry;
+  munmap(f, (size_t)st.st_size);
+  close(fd);
+  return entry;
+}
+
+static void nop_handler(int sig) { (void)sig; }
+
+int main(int argc, char** argv) {
+  setvbuf(stdout, NULL, _IONBF, 0);
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s ELF [ARG...]\n", argv[0]);
+    return 2;
+  }
+  trace = getenv("EL1_TRACE") != NULL;
+  signal(SIGUSR1, nop_handler);
+  signal(SIGPIPE, SIG_IGN);
+  CHECK(hv_vm_create(NULL));
+
+  ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+  if (ram == MAP_FAILED) {
+    perror("mmap");
+    return 1;
+  }
+  CHECK(hv_vm_map(ram, 0, RAM_SIZE, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+
+  // The upper half: the vectors and the stub code, for EL1.
+  uint64_t l1 = page_alloc(), l2 = page_alloc(), l3 = page_alloc();
+  uint64_t vec_page = page_alloc(), stub_page = page_alloc();
+  sys_root = l1;
+  pt(l1)[0] = l2 | PTE_VALID;
+  pt(l2)[0] = l3 | PTE_VALID;
+  pt(l3)[0] = vec_page | PTE_AF | PTE_SH | PTE_RO | PTE_UXN | PTE_VALID;
+  pt(l3)[1] = stub_page | PTE_AF | PTE_SH | PTE_RO | PTE_UXN | PTE_VALID;
+  // Vectors: "hvc #(0x100+n); eret".
+  uint32_t* vec = (uint32_t*)(ram + vec_page);
+  for (uint32_t n = 0; n < 16; n++) {
+    vec[n * 32] = 0xd4000002 | (0x100 + n) << 5;
+    vec[n * 32 + 1] = 0xd69f03e0;
+  }
+  uint32_t* stub = (uint32_t*)(ram + stub_page);
+  stub[STUB_SIGRET / 4] = 0xd2801168;      // mov x8, #139
+  stub[STUB_SIGRET / 4 + 1] = 0xd4000001;  // svc #0
+  stub[STUB_FLUSH / 4] = 0xd508831f;       // tlbi vmalle1is
+  stub[STUB_FLUSH / 4 + 1] = 0xd5033b9f;   // dsb ish
+  stub[STUB_FLUSH / 4 + 2] = 0xd5033fdf;   // isb
+  stub[STUB_FLUSH / 4 + 3] = 0xd4000002 | HVC_FLUSHED << 5;
+  pt_root = page_alloc();
+  pool_used = 0;
+
+  fds[0] = (struct gfd){.kind = FD_HOST, .host = 0};
+  fds[1] = (struct gfd){.kind = FD_HOST, .host = 1};
+  fds[2] = (struct gfd){.kind = FD_HOST, .host = 2};
+
+  uint64_t entry = load_elf(argv[1]);
+
+  // The initial stack: argc, argv, envp, auxv.
+  map_region(STACK_TOP - STACK_SIZE, STACK_TOP, 3, NULL, 0);
+  uint64_t strs = STACK_TOP - 0x10000;
+  uint64_t init[64 + 12];
+  int n = 0;
+  if (argc - 1 > 64) {
+    fprintf(stderr, "too many arguments\n");
+    return 2;
+  }
+  uint8_t rnd[16];
+  arc4random_buf(rnd, sizeof(rnd));
+  copy_out(strs, rnd, sizeof(rnd));
+  uint64_t str = strs + 16;
+  init[n++] = (uint64_t)(argc - 1);
+  for (int i = 1; i < argc; i++) {
+    init[n++] = str;
+    copy_out(str, argv[i], strlen(argv[i]) + 1);
+    str += strlen(argv[i]) + 1;
+  }
+  init[n++] = 0;  // The end of argv.
+  init[n++] = 0;  // The end of envp.
+  const uint64_t auxv[] = {
+      6, PAGE,    // AT_PAGESZ
+      16, 0x1fb,  // AT_HWCAP: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS
+      25, strs,   // AT_RANDOM
+      0, 0,       // AT_NULL
+  };
+  memcpy(&init[n], auxv, sizeof(auxv));
+  n += 8;
+  uint64_t sp = (strs - (uint64_t)n * 8) & ~0xfULL;
+  copy_out(sp, init, (size_t)n * 8);
+
+  struct gthread* t = calloc(1, sizeof(*t));
+  t->pc = entry;
+  t->cpsr = 0x3c5;  // EL1h, interrupts masked.
+  t->sp = sp;
+  t->tid = 1;
+  thread_main(t);
+  // The main thread of the program called exit. Wait for exit_group.
+  for (;;) pause();
+}

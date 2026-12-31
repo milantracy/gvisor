@@ -835,8 +835,8 @@ static void nop_handler(int sig) { (void)sig; }
 
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
-  if (argc != 2) {
-    fprintf(stderr, "usage: %s ELF\n", argv[0]);
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s ELF [ARG...]\n", argv[0]);
     return 2;
   }
   probe_print_env("el1go");
@@ -881,19 +881,33 @@ int main(int argc, char** argv) {
 
   // The initial stack: argc, argv, envp, auxv.
   uint64_t stack = (uint64_t)do_mmap(0, 8 << 20, 3, 0) + (8 << 20);
-  uint64_t strs = stack - 256;
-  strcpy(g2h(strs), "guest");
-  arc4random_buf(g2h(strs + 16), 16);
-  uint64_t init[] = {
-      1, strs, 0,        // argc, argv[0], NULL
-      0,                 // envp: NULL
-      6, GUEST_PAGE,     // AT_PAGESZ
-      16, 0x1fb,         // AT_HWCAP: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS
-      25, strs + 16,     // AT_RANDOM
-      0, 0,              // AT_NULL
+  uint64_t strs = stack - 0x10000;
+  uint64_t init[64 + 12];
+  int n = 0;
+  if (argc - 1 > 64) {
+    fprintf(stderr, "too many arguments\n");
+    return 2;
+  }
+  arc4random_buf(g2h(strs), 16);
+  uint64_t str = strs + 16;
+  init[n++] = (uint64_t)(argc - 1);
+  for (int i = 1; i < argc; i++) {
+    init[n++] = str;
+    strcpy(g2h(str), argv[i]);
+    str += strlen(argv[i]) + 1;
+  }
+  init[n++] = 0;  // The end of argv.
+  init[n++] = 0;  // The end of envp.
+  const uint64_t auxv[] = {
+      6, GUEST_PAGE,  // AT_PAGESZ
+      16, 0x1fb,      // AT_HWCAP: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS
+      25, strs,       // AT_RANDOM
+      0, 0,           // AT_NULL
   };
-  uint64_t sp = (strs - sizeof(init)) & ~0xfULL;
-  memcpy(g2h(sp), init, sizeof(init));
+  memcpy(&init[n], auxv, sizeof(auxv));
+  n += 8;
+  uint64_t sp = (strs - (uint64_t)n * 8) & ~0xfULL;
+  memcpy(g2h(sp), init, (size_t)n * 8);
 
   struct gthread* t = calloc(1, sizeof(*t));
   t->pc = entry;
