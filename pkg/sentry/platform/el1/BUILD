@@ -20,6 +20,7 @@ go_library(
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/hostarch",
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
@@ -40,6 +41,7 @@ go_test(
     tags = ["manual"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/cpuid",
         "//pkg/hostarch",
         "//pkg/memutil",
         "//pkg/sentry/arch",

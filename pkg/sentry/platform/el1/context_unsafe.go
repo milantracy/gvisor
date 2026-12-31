@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -40,6 +41,7 @@ func exitsyscall()
 const (
 	ecUnknown   = 0x00
 	ecSVC       = 0x15
+	ecSysReg    = 0x18
 	ecInsnAbort = 0x20
 	ecPCAlign   = 0x22
 	ecDataAbort = 0x24
@@ -48,6 +50,16 @@ const (
 
 	// esrWnR is set in ESR_EL1 if a data abort is from a write.
 	esrWnR = 1 << 6
+
+	// The fields of ESR_EL1 for ecSysReg (a trapped MSR, MRS or system
+	// instruction).
+	issSysRegRead     = 1 << 0
+	issSysRegCRmShift = 1
+	issSysRegRtShift  = 5
+	issSysRegCRnShift = 10
+	issSysRegOp1Shift = 14
+	issSysRegOp2Shift = 17
+	issSysRegOp0Shift = 20
 
 	// The si_code values of SIGSEGV.
 	segvMapErr = 1
@@ -103,7 +115,7 @@ func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *
 
 	switch st.vec {
 	case vecSync:
-		return c.sync(st)
+		return c.sync(st, ac)
 	case vecIRQ:
 		// The host layer has a signal for this thread. A system call
 		// lets the thread get it.
@@ -117,7 +129,7 @@ func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *
 }
 
 // sync handles a synchronous exception of the application.
-func (c *context) sync(st *state) (*linux.SignalInfo, hostarch.AccessType, error) {
+func (c *context) sync(st *state, ac *arch.Context64) (*linux.SignalInfo, hostarch.AccessType, error) {
 	switch ec := st.esr >> 26; ec {
 	case ecSVC:
 		return nil, hostarch.NoAccess, nil
@@ -144,10 +156,42 @@ func (c *context) sync(st *state) (*linux.SignalInfo, hostarch.AccessType, error
 		c.info.SetAddr(st.far)
 		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
 	default:
+		if ec == ecSysReg && emulateMRS(st.esr, ac) {
+			// The Sentry enters the application again with the
+			// changed state.
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+		}
 		c.info = linux.SignalInfo{Signo: int32(linux.SIGILL), Code: 1 /* ILL_ILLOPC */}
 		c.info.SetAddr(st.regs.Pc)
 		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
 	}
+}
+
+// emulateMRS emulates an MRS instruction of the application that reads an
+// ID register. esr is the syndrome of the trap of the instruction. On
+// success, emulateMRS writes the value to the target register and moves the
+// PC to the next instruction.
+func emulateMRS(esr uint64, ac *arch.Context64) bool {
+	if esr&issSysRegRead == 0 {
+		return false
+	}
+	r := cpuid.SysReg{
+		Op0: uint8(esr>>issSysRegOp0Shift) & 0x3,
+		Op1: uint8(esr>>issSysRegOp1Shift) & 0x7,
+		CRn: uint8(esr>>issSysRegCRnShift) & 0xf,
+		CRm: uint8(esr>>issSysRegCRmShift) & 0xf,
+		Op2: uint8(esr>>issSysRegOp2Shift) & 0x7,
+	}
+	val, ok := cpuid.HostFeatureSet().IDRegister(r)
+	if !ok {
+		return false
+	}
+	if rt := (esr >> issSysRegRtShift) & 0x1f; rt != 31 {
+		// Rt 31 is XZR.
+		ac.Regs.Regs[rt] = val
+	}
+	ac.Regs.Pc += 4
+	return true
 }
 
 // NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.

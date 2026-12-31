@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -218,6 +219,47 @@ func TestCounter(t *testing.T) {
 	a.syscall()
 	if second := a.ac.Regs.Regs[0]; first == 0 || second <= first {
 		t.Errorf("counter: got %d, then %d", first, second)
+	}
+}
+
+// TestIDRegisters checks that the application can read the ID registers that
+// Linux emulates and CTR_EL0, and no other register of EL1.
+func TestIDRegisters(t *testing.T) {
+	cpuid.Initialize()
+	a := newApp(t,
+		0xd5380000, // mrs x0, midr_el1
+		0xd5380601, // mrs x1, id_aa64isar0_el1
+		0xd53b0022, // mrs x2, ctr_el0
+		insnSVC,
+		0xd5381000, // mrs x0, sctlr_el1
+		insnBSelf)
+	a.ac.Regs.Regs[1] = ^uint64(0)
+	for {
+		_, _, err := a.run()
+		if err == nil {
+			break
+		}
+		if err != platform.ErrContextInterrupt {
+			t.Fatalf("Switch: got %v at PC %#x (ESR %#x), want a system call", err, a.ac.Regs.Pc, a.c.sp.st.esr)
+		}
+	}
+	if impl := a.ac.Regs.Regs[0] >> 24 & 0xff; impl != uint64(cpuid.HostFeatureSet().CPUImplementer()) {
+		t.Errorf("MIDR_EL1: got implementer %#x, want %#x", impl, cpuid.HostFeatureSet().CPUImplementer())
+	}
+	want, _ := cpuid.HostFeatureSet().IDRegister(cpuid.SysReg{Op0: 3, CRm: 6})
+	if got := a.ac.Regs.Regs[1]; got != want {
+		t.Errorf("ID_AA64ISAR0_EL1: got %#x, want %#x", got, want)
+	}
+	// Bit 31 of CTR_EL0 is RES1.
+	if ctr := a.ac.Regs.Regs[2]; ctr&(1<<31) == 0 {
+		t.Errorf("CTR_EL0: got %#x", ctr)
+	}
+	info, _, err := a.run()
+	if err != platform.ErrContextSignal || info.Signo != int32(linux.SIGILL) {
+		t.Fatalf("Switch: got %v and %+v, want SIGILL", err, info)
+	}
+	if want := uint64(codeAddr + 16); a.ac.Regs.Pc != want || info.Addr() != want {
+		t.Errorf("SIGILL: PC %#x, address %#x, want %#x", a.ac.Regs.Pc, info.Addr(), want)
 	}
 }
 
