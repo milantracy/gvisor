@@ -1,4 +1,4 @@
-// Copyright 2021 The gVisor Authors.
+// Copyright 2026 The gVisor Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,28 +13,75 @@
 // limitations under the License.
 
 //go:build darwin
-// +build darwin
 
 package sighandling
 
 import (
-	"errors"
+	"os"
+	"os/signal"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 )
 
-// IgnoreChildStop sets the SA_NOCLDSTOP flag, causing child processes to not
-// generate SIGCHLD when they stop.
-func IgnoreChildStop() error {
-	return errors.New("IgnoreChildStop not supported on Darwin")
+// hostSignals maps the Linux signals to forward to the darwin signals with
+// the same meaning. darwin numbers signals differently from Linux, and has no
+// SIGSTKFLT or SIGPWR.
+var hostSignals = map[linux.Signal]unix.Signal{
+	linux.SIGHUP:    unix.SIGHUP,
+	linux.SIGINT:    unix.SIGINT,
+	linux.SIGQUIT:   unix.SIGQUIT,
+	linux.SIGILL:    unix.SIGILL,
+	linux.SIGTRAP:   unix.SIGTRAP,
+	linux.SIGABRT:   unix.SIGABRT,
+	linux.SIGBUS:    unix.SIGBUS,
+	linux.SIGFPE:    unix.SIGFPE,
+	linux.SIGKILL:   unix.SIGKILL,
+	linux.SIGUSR1:   unix.SIGUSR1,
+	linux.SIGSEGV:   unix.SIGSEGV,
+	linux.SIGUSR2:   unix.SIGUSR2,
+	linux.SIGALRM:   unix.SIGALRM,
+	linux.SIGTERM:   unix.SIGTERM,
+	linux.SIGCONT:   unix.SIGCONT,
+	linux.SIGSTOP:   unix.SIGSTOP,
+	linux.SIGTSTP:   unix.SIGTSTP,
+	linux.SIGTTIN:   unix.SIGTTIN,
+	linux.SIGTTOU:   unix.SIGTTOU,
+	linux.SIGXCPU:   unix.SIGXCPU,
+	linux.SIGXFSZ:   unix.SIGXFSZ,
+	linux.SIGVTALRM: unix.SIGVTALRM,
+	linux.SIGPROF:   unix.SIGPROF,
+	linux.SIGWINCH:  unix.SIGWINCH,
+	linux.SIGIO:     unix.SIGIO,
+	linux.SIGSYS:    unix.SIGSYS,
 }
 
-// ReplaceSignalHandler replaces the existing signal handler for the provided
-// signal with the function pointer at `handler`. This bypasses the Go runtime
-// signal handlers, and should only be used for low-level signal handlers where
-// use of signal.Notify is not appropriate.
+// StartSignalForwarding ensures that synchronous signals are passed to the
+// given handler function and returns a callback that stops signal delivery.
+// The handler gets the Linux number of each host signal.
 //
-// It stores the value of the previously set handler in previous.
-func ReplaceSignalHandler(sig unix.Signal, handler uintptr, previous *uintptr) error {
-	return errors.New("ReplaceSignalHandler not supported on Darwin")
+// Note that this function permanently takes over signal handling. After the
+// stop callback, signals revert to the default Go runtime behavior, which
+// cannot be overridden with external calls to signal.Notify.
+func StartSignalForwarding(handler func(linux.Signal)) func() {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+
+	// As on Linux, there is one channel per Linux standard signal, and
+	// sigchans[N-1] is the channel of Linux signal N. Signals that Linux
+	// does not forward (SIGURG, SIGPIPE, SIGCHLD) are not in hostSignals.
+	var sigchans []chan os.Signal
+	for sig := 1; sig <= numSignals+1; sig++ {
+		sigchan := make(chan os.Signal, 1)
+		sigchans = append(sigchans, sigchan)
+		if hostSig, ok := hostSignals[linux.Signal(sig)]; ok {
+			signal.Notify(sigchan, hostSig)
+		}
+	}
+	go handleSignals(sigchans, handler, stop, done) // S/R-SAFE: synchronized by Kernel.extMu.
+
+	return func() {
+		close(stop)
+		<-done
+	}
 }

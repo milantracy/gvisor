@@ -32,6 +32,29 @@ go_binary(
     ],
 )
 
+# gvisor_sentry_hvf is the Sentry for macOS that runs in a virtual machine,
+# as the Sentry of the KVM platform does on Linux. It is a Linux binary with
+# the hvf platform only. Build it with
+# --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64.
+go_binary(
+    name = "gvisor_sentry_hvf",
+    srcs = ["sentry_main.go"],
+    gotags = ["gvisor_hvf"],
+    noasan = True,
+    pure = True,
+    static = True,
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+    visibility = ["//visibility:public"],
+    x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
+    deps = [
+        "//runsc/cli/sentrycli",
+        "//runsc/gvisorbinaries",
+    ],
+)
+
 go_binary(
     name = "gvisor_sentry-race",
     srcs = ["sentry_main.go"],

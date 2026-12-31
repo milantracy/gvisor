@@ -257,31 +257,11 @@ func (c *Do) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommand
 		return util.Errorf("FetchSpec failed: %v", err)
 	}
 
-	var checkedPasstBin sandbox.CheckedPasstBinary
-	if conf.Network == config.NetworkNone {
-		addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
-	} else if conf.Rootless {
-		var clean func()
-		checkedPasstBin, clean, err = c.setupRootlessNet(conf, spec, "/", sandbox.ResolvePasstBinary)
-		if err != nil {
-			return util.Errorf("Error setting up rootless network: %v", err)
-		}
-		defer clean()
-	} else {
-		switch clean, err := c.setupNet(cid, spec); err {
-		case errNoDefaultInterface:
-			log.Warningf("Network interface not found, using internal network")
-			addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
-			conf.Network = config.NetworkHost
-
-		case nil:
-			// Setup successful.
-			defer clean()
-
-		default:
-			return util.Errorf("Error setting up network: %v", err)
-		}
+	checkedPasstBin, clean, err := c.setupNetwork(conf, cid, spec)
+	if err != nil {
+		return util.Errorf("%v", err)
 	}
+	defer clean()
 
 	return startContainerAndWait(spec, conf, cid, checkedPasstBin, waitStatus)
 }

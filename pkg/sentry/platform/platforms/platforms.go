@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux && !debug
-// +build linux,!debug
+//go:build linux && !debug && !gvisor_hvf
+// +build linux,!debug,!gvisor_hvf
 
 // Package platforms imports all available platform packages.
 package platforms

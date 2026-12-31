@@ -68,6 +68,7 @@ const (
 	checkpointGoferName         = "checkpointgofer"
 	netgoferName                = "runsc-netgofer"
 	gvisorSentryName            = "gvisor_sentry"
+	hvfHostName                 = "gvisor_hvf_host"
 	gvisorSentryPluginStackName = "gvisor_sentry_plugin_stack"
 	prewarmerName               = "gvisor-sentry-prewarmer"
 	fdParkingName               = "runsc-fd-parking"
@@ -210,6 +211,9 @@ var (
 	Netgofer = Binary{Name: netgoferName}
 	// GvisorSentry is the sentry (kernel) sidecar binary.
 	GvisorSentry = Binary{Name: gvisorSentryName}
+	// HVFHost is the macOS binary that makes the virtual machine for
+	// `GvisorSentry` on macOS, and does its Linux system calls.
+	HVFHost = Binary{Name: hvfHostName}
 	// GvisorSentryPluginStack is the sentry sidecar binary with a plugin
 	// network stack linked in.
 	// Only present in plugin-enabled installations, so not part of `All`.

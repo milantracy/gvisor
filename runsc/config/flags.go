@@ -59,7 +59,6 @@ const (
 	maxQDiscTBFBurst     = uint64(1<<32 - 1)
 	defaultQDiscTBFRate  = uint64(0)
 	defaultQDiscTBFBurst = uint64(0)
-	defaultRootDir       = "/var/run/runsc"
 	xdgRuntimeDirEnvVar  = "XDG_RUNTIME_DIR"
 )
 
@@ -67,7 +66,7 @@ const (
 func RegisterFlags(flagSet *flag.FlagSet) {
 	// Although these flags are not part of the OCI spec, they are used by
 	// Docker, and thus should not be changed.
-	flagSet.String("root", "", fmt.Sprintf("root directory for storage of container state, defaults are $%s/runsc, %s.", xdgRuntimeDirEnvVar, defaultRootDir))
+	flagSet.String("root", "", fmt.Sprintf("root directory for storage of container state, defaults are $%s/runsc, %s.", xdgRuntimeDirEnvVar, defaultRootDirHelp))
 	flagSet.String("log", "", "file path where internal debug information is written, default is stdout.")
 	flagSet.String("log-format", "text", "log format: text (default), json, or json-k8s.")
 	flagSet.Bool(flagDebug, false, "enable debug logging.")
@@ -107,7 +106,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Bool("strace-event", false, "send strace to event.")
 
 	// Flags that control sandbox runtime behavior.
-	flagSet.String("platform", "systrap", "specifies which platform to use: systrap (default), ptrace, kvm, auto. auto picks the best platform usable on the host.")
+	flagSet.String("platform", defaultPlatform, "specifies which platform to use: systrap (default), ptrace, kvm, auto. auto picks the best platform usable on the host.")
 	flagSet.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform), or comma-separated platform=path pairs (e.g. kvm=/dev/kvm2) that apply only to the named platforms. "+
 		"If unset, will use a sane platform-specific default. --platform=auto accepts only platform=path pairs.")
 	flagSet.String("watchdog-action", "log", "sets what action the watchdog takes when triggered: log (default), panic.")
@@ -166,14 +165,14 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("override-procs", "", "comma-separated list of proc files to override with stubs (e.g. kallsyms)")
 
 	flagSet.Var(DeviceCgroupEnforce.Ptr(), "device-cgroup", "sandbox host device restrictions: enforce (default, abort if device cgroup setup fails), best-effort (warn if installation fails), or skip (omit device rules).")
-	flagSet.Bool("ignore-cgroups", false, "skip host cgroup setup for the sandbox and its containers, including device rules, regardless of --device-cgroup.")
+	flagSet.Bool("ignore-cgroups", defaultIgnoreCgroups, "skip host cgroup setup for the sandbox and its containers, including device rules, regardless of --device-cgroup.")
 	flagSet.Var(UTSNamespacePolicyEnforce.Ptr(), "uts-namespace-policy", "how to handle a non-empty UTS namespace path in root container specs: enforce (default, reject joining an existing UTS namespace) or ignore (bypass check and use the sandbox's virtualized UTS namespace).")
 	flagSet.Var(inSandboxCgroupTypePtr(InSandboxCgroupV1), flagInSandboxCgroup, "cgroup setup to use inside the sandbox: v1 (default), v2.")
 	flagSet.Int("fdlimit", -1, "Specifies a limit on the number of host file descriptors that can be open. Applies separately to the sentry and gofer. Note: each file in the sandbox holds more than one host FD open.")
 	flagSet.Int("dcache", -1, "Set the global dentry cache size. This acts as a coarse-grained control on the number of host FDs simultaneously open by the sentry. If negative, per-mount caches are used.")
 	flagSet.Bool("iouring", false, "TEST ONLY; Enables io_uring syscalls in the sentry. Support is experimental and very limited.")
 	flagSet.Var(LandlockDisabled.Ptr(), "landlock", "TEST ONLY; controls the Landlock syscalls: disabled (default) or enabled. With enabled, a task restricted by Landlock fails the filesystem operations that are not checked against its Landlock domain yet.")
-	flagSet.Bool("directfs", true, "directly access the container filesystems from the sentry. Sentry runs with higher privileges.")
+	flagSet.Bool("directfs", defaultDirectFS, "directly access the container filesystems from the sentry. Sentry runs with higher privileges.")
 	flagSet.Bool("TESTONLY-nftables", false, "TEST ONLY; Enables nftables support in the sentry.")
 
 	// Flags that control sandbox runtime behavior: network related.
@@ -341,7 +340,7 @@ func DefaultRootDir() string {
 	if runtimeDir := os.Getenv(xdgRuntimeDirEnvVar); runtimeDir != "" {
 		return filepath.Join(runtimeDir, "runsc")
 	}
-	return defaultRootDir
+	return osDefaultRootDir()
 }
 
 // NewFromFlags creates a new Config with values coming from command line flags.

@@ -10,8 +10,10 @@ go_library(
     srcs = [
         "cgroup.go",
         "cgroup_v2.go",
+        "cgroup_v2_darwin.go",
         "cgroup_v2_unsafe.go",
         "devices.go",
+        "devices_linux.go",
         "devices_unsafe.go",
         "systemd.go",
     ],

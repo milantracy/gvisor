@@ -9,6 +9,8 @@ go_library(
     name = "unet",
     srcs = [
         "unet.go",
+        "unet_darwin.go",
+        "unet_linux_unsafe.go",
         "unet_unsafe.go",
     ],
     visibility = ["//visibility:public"],
@@ -24,6 +26,8 @@ go_test(
     name = "unet_test",
     size = "small",
     srcs = [
+        "unet_darwin_test.go",
+        "unet_linux_test.go",
         "unet_test.go",
     ],
     embed = [":unet"],

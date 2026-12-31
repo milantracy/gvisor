@@ -12,6 +12,8 @@ go_library(
         "cgo_enabled.go",
         "config.go",
         "config_bundles.go",
+        "defaults_darwin.go",
+        "defaults_linux.go",
         "flags.go",
         "flags_graveyard.go",
     ],
@@ -32,6 +34,7 @@ go_test(
     size = "small",
     srcs = [
         "config_test.go",
+        "defaults_darwin_test.go",
         "flags_test.go",
     ],
     embed = [":config"],

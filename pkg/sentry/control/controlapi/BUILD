@@ -17,6 +17,8 @@ go_library(
         "proc.go",
         "state.go",
         "usage.go",
+        "usage_darwin.go",
+        "usage_linux.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [

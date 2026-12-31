@@ -70,12 +70,8 @@ type MemoryUsageRecord struct {
 func NewMemoryUsageRecord(usageFile, platformFile os.File) (*MemoryUsageRecord, error) {
 	// A mapping faults on access to a page past the end of its file.
 	// The usage file must be sealed against shrinking, and large enough.
-	seals, err := unix.FcntlInt(usageFile.Fd(), unix.F_GET_SEALS, 0)
-	if err != nil {
-		return nil, fmt.Errorf("cannot get seals of usage file: %w", err)
-	}
-	if seals&unix.F_SEAL_SHRINK == 0 {
-		return nil, fmt.Errorf("usage file is not sealed against shrinking")
+	if err := checkSealedAgainstShrink(usageFile.Fd()); err != nil {
+		return nil, err
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(int(usageFile.Fd()), &stat); err != nil {

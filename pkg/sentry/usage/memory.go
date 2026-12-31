@@ -264,7 +264,7 @@ func Init() error {
 	initOnce.Do(func() {
 		initErr = func() error {
 			const name = "memory-usage"
-			fd, err := memutil.CreateMemFD(name, unix.MFD_ALLOW_SEALING)
+			fd, err := memutil.CreateMemFD(name, usageFileFlags)
 			if err != nil {
 				return fmt.Errorf("error creating usage file: %v", err)
 			}
@@ -272,7 +272,7 @@ func Init() error {
 			if err := file.Truncate(int64(RTMemoryStatsSize)); err != nil {
 				return fmt.Errorf("error truncating usage file: %v", err)
 			}
-			if _, err := unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SHRINK|unix.F_SEAL_SEAL); err != nil {
+			if err := sealUsageFile(file.Fd()); err != nil {
 				return fmt.Errorf("cannot seal usage file: %w", err)
 			}
 			// Note: We rely on the returned page being initially zeroed. This will

@@ -178,8 +178,8 @@ func deviceRuleForPath(path, access string) (cgroup.DeviceRule, error) {
 		return cgroup.DeviceRule{}, fmt.Errorf("stat(%q): %w", path, err)
 	}
 	r := cgroup.DeviceRule{
-		Major:  int64(unix.Major(st.Rdev)),
-		Minor:  int64(unix.Minor(st.Rdev)),
+		Major:  int64(unix.Major(uint64(st.Rdev))),
+		Minor:  int64(unix.Minor(uint64(st.Rdev))),
 		Access: access,
 	}
 	switch st.Mode & unix.S_IFMT {

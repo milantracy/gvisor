@@ -19,6 +19,8 @@ go_library(
         "cpu.go",
         "io.go",
         "memory.go",
+        "memory_darwin.go",
+        "memory_linux.go",
         "memory_mutex.go",
         "memory_unsafe.go",
         "usage.go",
