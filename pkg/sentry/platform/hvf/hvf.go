@@ -132,8 +132,13 @@ func New(opts platform.Options) (*HVF, error) {
 // SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
 func (*HVF) SupportsAddressSpaceIO() bool { return false }
 
+// mapUnit is the unit of the ranges that the memory manager maps on a fault.
+// MapFile gets the physical address of each page that it maps from the host
+// layer, so its cost is in proportion to the size of the range.
+const mapUnit = 2 << 20
+
 // MapUnit implements platform.Platform.MapUnit.
-func (*HVF) MapUnit() uint64 { return 0 }
+func (*HVF) MapUnit() uint64 { return mapUnit }
 
 // MaxUserAddress implements platform.Platform.MaxUserAddress.
 func (*HVF) MaxUserAddress() hostarch.Addr { return hostarch.Addr(ring0.MaximumUserAddress) }
