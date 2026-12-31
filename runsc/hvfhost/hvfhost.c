@@ -295,6 +295,7 @@ static _Atomic uint64_t exits_total, demand_faults, flushes, irqs_injected, unkn
 #define L_EEXIST 17
 #define L_ENODEV 19
 #define L_EINVAL 22
+#define L_EFBIG 27
 #define L_EMFILE 24
 #define L_ENOTTY 25
 #define L_ERANGE 34
@@ -548,13 +549,20 @@ struct memfile {
   size_t npages;
 };
 
+// A memory file cannot have more pages than the RAM.
+#define MEMFILE_MAX_PAGES (RAM_SIZE / PAGE)
+#define NO_PAGE (~0ULL)
+
 // Returns the IPA of page n of the file. Makes the page if create is set.
+// Returns NO_PAGE if create is set and the file cannot have a page n.
 static uint64_t memfile_page(struct memfile* f, uint64_t n, bool create) {
+  if (n >= MEMFILE_MAX_PAGES) return create ? NO_PAGE : 0;
   if (n >= f->npages) {
     if (!create) return 0;
     size_t want = f->npages ? f->npages : 1024;
     while (want <= n) want *= 2;
     f->pages = realloc(f->pages, want * sizeof(*f->pages));
+    if (!f->pages) die("out of memory");
     memset(f->pages + f->npages, 0, (want - f->npages) * sizeof(*f->pages));
     f->npages = want;
   }
@@ -764,8 +772,12 @@ static int handle_fault(uint64_t va, bool write, bool exec, bool* stale) {
       uint64_t page = v->hm     ? v->hm->ipa + v->off + in_area
                       : v->file ? memfile_page(v->file, (v->off + in_area) / PAGE, true)
                                 : page_alloc();
-      *pte = page | pte_attrs(v->prot);
-      atomic_fetch_add(&demand_faults, 1);
+      if (page == NO_PAGE) {
+        ret = SEGV_MAPERR;
+      } else {
+        *pte = page | pte_attrs(v->prot);
+        atomic_fetch_add(&demand_faults, 1);
+      }
     } else if (!(*pte & 1)) {
       *pte = (*pte & PTE_ADDR) | pte_attrs(v->prot);
     }
@@ -1159,6 +1171,7 @@ static pthread_mutex_t fd_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct gfd fds[MAX_FDS];
 
 static int fd_new(enum fd_kind kind, int host, struct memfile* file, int min) {
+  if (min < 0 || min >= MAX_FDS) return -L_EINVAL;
   pthread_mutex_lock(&fd_mu);
   int fd = -L_EMFILE;
   for (int i = min; i < MAX_FDS; i++) {
@@ -1250,8 +1263,12 @@ static int64_t memfile_io(struct memfile* f, uint64_t va, uint64_t n, uint64_t o
     uint64_t chunk = PAGE - ((off + done) & (PAGE - 1));
     if (chunk > n - done) chunk = n - done;
     pthread_mutex_lock(&mm_mu);
-    uint64_t page = memfile_page(f, (off + done) / PAGE, true);
+    uint64_t page = off + done < off ? NO_PAGE : memfile_page(f, (off + done) / PAGE, true);
     pthread_mutex_unlock(&mm_mu);
+    if (page == NO_PAGE) {
+      if (!done) return -L_EFBIG;
+      break;
+    }
     uint8_t* p = ram + page + ((off + done) & (PAGE - 1));
     bool ok = write ? copy_in(va + done, p, chunk) : copy_out(va + done, p, chunk);
     if (!ok) return done ? (int64_t)done : -L_EFAULT;
@@ -2460,12 +2477,12 @@ static void profile_allow(char** buf, size_t* len, size_t* cap, const char* kind
     if (!*buf) die("out of memory");
   }
   char* p = *buf + *len;
-  p += sprintf(p, "(allow file-read-metadata (%s \"", kind);
+  p += snprintf(p, *cap - *len, "(allow file-read-metadata (%s \"", kind);
   for (const char* c = path; *c; c++) {
     if (*c == '"' || *c == '\\') *p++ = '\\';
     *p++ = *c;
   }
-  p += sprintf(p, "\"))\n");
+  p += snprintf(p, *cap - (size_t)(p - *buf), "\"))\n");
   *len = (size_t)(p - *buf);
 }
 
@@ -2490,7 +2507,7 @@ static int64_t confine(void) {
     char path[MAXPATHLEN];
     char* err = NULL;
     if (!profile) die("out of memory");
-    len = (size_t)sprintf(profile, "(version 1)\n(deny default)\n");
+    len = (size_t)snprintf(profile, cap, "(version 1)\n(deny default)\n");
     for (int fd = 0; fd < 4096; fd++) {
       if (fcntl(fd, F_GETPATH, path) == 0 && path[0] == '/') profile_allow(&profile, &len, &cap, "literal", path);
     }
@@ -2660,8 +2677,13 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       if (!f) return -L_EBADF;
       const uint64_t f_dupfd = 0, f_getfl = 3, f_setfl = 4, f_dupfd_cloexec = 1030, l_nonblock = 04000;
       if (a[1] == f_dupfd || a[1] == f_dupfd_cloexec) {
-        int fd = fd_new(f->kind, f->kind == FD_HOST ? dup(f->host) : f->host, f->file, (int)a[2]);
-        if (fd >= 0) fds[fd].ev = f->ev;
+        int host = f->kind == FD_HOST ? dup(f->host) : f->host;
+        int fd = fd_new(f->kind, host, f->file, (int)a[2]);
+        if (fd >= 0) {
+          fds[fd].ev = f->ev;
+        } else if (f->kind == FD_HOST && host >= 0) {
+          close(host);
+        }
         return fd;
       }
       if (a[1] == f_getfl) {

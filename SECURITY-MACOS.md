@@ -140,8 +140,15 @@ those files.
 
 These items can make the macOS layers stronger. They are not done.
 
-1.  **Make the host program safe.** Write it in a memory-safe language, or
-    fuzz its system call layer with a Sentry that sends bad arguments.
+1.  **Make the host program safe.** Write it in a memory-safe language,
+    and review it. A first fuzz test is there (`runsc/hvfhost/hvffuzz`): a
+    program in the place of the Sentry makes system calls with bad
+    arguments. It found two errors, now fixed: an index before the start
+    of the table of file descriptors, and an allocation with no limit and
+    no check. After that, 500 runs found no error. The test makes its
+    arguments at random, so it does not go deep, and it does not find
+    races. Two threads of the Sentry can still use the table of file
+    descriptors at the same time with no lock in some calls.
     Limit its XNU system calls: the Seatbelt profiles of Apple use the
     operations `syscall-unix`, `syscall-mach` and `syscall-mig` to allow
     only some system calls. If a profile from `sandbox_init` can use these
