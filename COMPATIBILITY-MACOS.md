@@ -39,6 +39,40 @@ Mac yet.
 | `busybox` | `dmesg`, interactive `sh`, OCI lifecycle (see [README](README.md)) | Pass |
 | `hello-world` | `/hello` | Pass |
 
+## Results with the `el1` platform
+
+With `--platform=el1` the Sentry runs inside the virtual machine (see the
+[README](README.md#the-sentry-inside-the-virtual-machine)). The tests are
+the same as in the table above, on the same Mac.
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-30 |
+| Branch | `macos-port/prototype` |
+| Network | `--network=sandbox` (the default) |
+| Root filesystem | The image as a directory. For `postgres`, the image as a tar file |
+
+| Image | Test | Result |
+|---|---|---|
+| `alpine:3.20` | `apk update`, `apk add curl jq git`, HTTPS request with `curl` | Pass |
+| `python:3.13-slim` | `pip install numpy pandas requests`; numpy linear algebra, pandas, HTTPS with `requests`, `multiprocessing` with 4 processes | Pass in 15 of 15 runs with the host program of this branch. One earlier run did not end (see the [security model](SECURITY-MACOS.md#the-el1-platform)) |
+| `python:3.13-slim` | `ThreadingHTTPServer` with 32 client threads, 3000 requests | Pass. 876 to 2137 requests/s in 6 runs (`hvf` on the same day: 323 to 972 requests/s in 4 runs) |
+| `node:22-slim` | `npm install express`; Express server with 200 requests, `worker_threads`, `crypto`, `zlib`, HTTPS with `fetch` | Pass |
+| `golang:1.23-alpine` | `go get` of a module, `go build`, a program with 1000 goroutines and HTTPS, `go test strings` | Pass |
+| `nginx:alpine` | Start `nginx`, 200 requests with `wget` | Pass |
+| `redis:alpine` | `redis-server`, `redis-benchmark` (SET, GET, 50000 requests) | Pass. 48600 to 68900 SET and 62300 to 104800 GET requests/s in 5 runs (`hvf` on the same day: 39000 to 44800 SET and 44900 to 55600 GET in 3 runs) |
+| `postgres:16-alpine` | `initdb`, `pg_ctl start`, SQL with 100000 rows, `pgbench` (4 clients, 10 s), `pg_ctl stop -m fast` | Pass. 15900 and 17800 transactions/s in 2 runs, no failed transactions (`hvf` on the same day: 7800 in 1 run) |
+
+The numbers are from a few runs on a Mac that also did other work. They
+show the direction, not an exact ratio.
+
+Also tested with `el1`: an interactive shell on a terminal (window size,
+line editing), and `create`, `start`, `state`, `exec`, `ps`, `kill`,
+`wait` and `delete`.
+
+With `el1`, the application has 4 KiB pages, as on most Linux arm64
+systems. With `hvf` it has 16 KiB pages.
+
 ## System call tests
 
 We ran 60 binaries of the gVisor system call tests
@@ -58,6 +92,12 @@ scripts and the setup are in
 | Pass | 2993 |
 | Fail | 0 |
 | Skip | 99 (the tests skip these cases on gVisor, or on this platform) |
+
+With `PLATFORM=el1` (2026-12-30), the same 60 binaries give 2992 passes,
+1 failure and 99 skips. The failure is
+`PrctlTest.OrphansReparentedToSubreaper`: its helper program was built for
+16 KiB pages and prints a warning on 4 KiB pages, which the test does not
+expect in the output.
 
 The setup is the same as the Linux test runner (`//test/runner`), with
 these differences:

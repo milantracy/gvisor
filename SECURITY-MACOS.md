@@ -98,6 +98,33 @@ All of the processes run as your user. None of them needs root.
     access are not available on macOS. They are not part of the security
     model.
 
+## The `el1` platform
+
+With `--platform=el1`, the Sentry runs inside the VM (see the
+[README](README.md#the-sentry-inside-the-virtual-machine)). The layers
+change as follows. All other layers are the same as for `hvf`.
+
+| Layer | `hvf` | `el1` |
+|---|---|---|
+| 1. Application to host kernel | Each system call stops the VM and goes to the Sentry, a macOS process. | The application runs at EL0 and the Sentry at EL1 of the same VM. The page tables of the VM keep the memory of the Sentry from the application, as with KVM on Linux. |
+| 3. Sentry to host kernel | The Sentry is a macOS process. It can make every XNU system call. Seatbelt stops operations. | The Sentry is in the VM. It cannot make XNU system calls. It asks the host program `gvisor_el1_host` for each Linux system call, and that program does about 100 of them. An attacker who controls the Sentry must find a bug in that program or in Hypervisor.framework. Then the attacker controls a macOS process that has the same Seatbelt profile as the `hvf` Sentry. |
+
+What is weaker or not known for `el1`:
+
+-   `gvisor_el1_host` is new C code. C is not a memory-safe language.
+    Nobody has reviewed or fuzzed it. It reads its input (system call
+    arguments, memory addresses) from a Sentry that can be under the
+    control of an attacker.
+-   The system call filter of the Sentry (seccomp) has no function. The
+    limit is the set of calls that `gvisor_el1_host` does.
+-   One time in the tests, `gvisor_el1_host` stopped in the macOS kernel
+    during a write to a file that the VM also had as mapped memory. The
+    process could not be stopped, also not with `SIGKILL`. A later change
+    keeps such writes away from the memory of the VM, and the problem did
+    not occur again in 15 runs of the same test. The cause in the macOS
+    kernel is not confirmed. Thus an application can possibly cause a
+    process that stays until the Mac starts again.
+
 ## Possible improvements
 
 These items can make the macOS layers stronger. They are not done.

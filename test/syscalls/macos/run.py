@@ -28,6 +28,7 @@ TESTS = sys.argv[4:]
 BIN_TIMEOUT = int(os.environ.get("BIN_TIMEOUT", "600"))
 CASE_TIMEOUT = int(os.environ.get("CASE_TIMEOUT", "120"))
 JOBS = int(os.environ.get("JOBS", "4"))
+PLATFORM = os.environ.get("PLATFORM", "hvf")
 ROOT = os.path.join(OUT, "state")
 
 ALL_CAPS = [
@@ -47,7 +48,7 @@ ALL_CAPS = [
 ENV = [
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME=/root",
-    "TEST_ON_GVISOR=hvf",
+    "TEST_ON_GVISOR=" + PLATFORM,
     "GVISOR_NETWORK=none",
     "GVISOR_RUNTIME=runsc",
     "IOURING_ENABLED=FALSE",
@@ -89,7 +90,7 @@ def run(name, args, timeout):
         json.dump(spec(args), f)
     cid = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:200]
     # The runsc flags of test/runner that apply on macOS.
-    cmd = [RUNSC, "--root=" + ROOT, "--network=none", "--allow-suid", "--net-raw",
+    cmd = [RUNSC, "--root=" + ROOT, "--platform=" + PLATFORM, "--network=none", "--allow-suid", "--net-raw",
            "--allow-packet-socket-write=true", "--watchdog-action=panic", "run", "--bundle", bundle, cid]
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

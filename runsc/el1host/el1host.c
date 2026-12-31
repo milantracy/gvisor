@@ -46,6 +46,7 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1150,7 +1151,7 @@ struct gfd {
   bool nonblock;
   int8_t regular;  // 0: not known. 1: a regular host file. -1: not one.
 };
-#define MAX_FDS 1024
+#define MAX_FDS 65536
 static pthread_mutex_t fd_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct gfd fds[MAX_FDS];
 
@@ -2863,7 +2864,16 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       uint64_t res = nr == L_getrlimit ? a[0] : a[1];
       const uint64_t rlimit_nofile = 7;
       uint64_t lim[2] = {~0ULL, ~0ULL};
-      if (res == rlimit_nofile) lim[0] = lim[1] = MAX_FDS;
+      if (res == rlimit_nofile) {
+        // The limit of the host. The Sentry makes the limit of the
+        // application from it.
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return lerr(errno);
+        // Linux has no limit larger than this value (fs.nr_open).
+        const uint64_t nr_open = 1 << 20;
+        lim[0] = rl.rlim_cur < nr_open ? rl.rlim_cur : nr_open;
+        lim[1] = rl.rlim_max < nr_open ? rl.rlim_max : nr_open;
+      }
       return !out || copy_out(out, lim, sizeof(lim)) ? 0 : -L_EFAULT;
     }
     case L_prctl: {
