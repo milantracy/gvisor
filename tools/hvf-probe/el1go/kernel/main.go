@@ -91,7 +91,9 @@ func enterApp(tramp, cpu uintptr)
 // alloc returns n zero pages that the garbage collector does not move or
 // free.
 func alloc(n int) uintptr {
-	b, err := syscall.Mmap(-1, 0, n*pageSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	// The host sets the access in stage 2 from the protection. Code pages
+	// of the vectors and of the application need PROT_EXEC.
+	b, err := syscall.Mmap(-1, 0, n*pageSize, syscall.PROT_READ|syscall.PROT_WRITE|syscall.PROT_EXEC, syscall.MAP_ANON|syscall.MAP_PRIVATE)
 	if err != nil {
 		panic(err)
 	}

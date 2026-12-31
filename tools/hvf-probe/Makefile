@@ -61,3 +61,10 @@ $(OUT)/el1go-kernel: el1go/kernel/main.go el1go/kernel/el1_arm64.s | $(OUT)
 
 run-el1go-kernel: $(OUT)/el1go $(OUT)/el1go-kernel
 	./$(OUT)/el1go $(OUT)/el1go-kernel
+
+# A Go program at EL1 that uses signals and faults.
+$(OUT)/el1go-signals: el1go/signals/main.go | $(OUT)
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o $@ ./el1go/signals
+
+run-el1go-signals: $(OUT)/el1go $(OUT)/el1go-signals
+	./$(OUT)/el1go $(OUT)/el1go-signals
