@@ -11,6 +11,7 @@ go_library(
         "platformdesc.go",
         "platformdesc_amd64.go",
         "platformdesc_darwin.go",
+        "platformdesc_el1.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [

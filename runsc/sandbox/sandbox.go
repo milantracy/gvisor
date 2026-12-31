@@ -2135,6 +2135,9 @@ func sentryBinary(conf *config.Config) *gvisorbinaries.Binary {
 	if conf.Network == config.NetworkPlugin {
 		return &gvisorbinaries.GvisorSentryPluginStack
 	}
+	if conf.Platform == "el1" {
+		return &gvisorbinaries.GvisorSentryEL1
+	}
 	return &gvisorbinaries.GvisorSentry
 }
 

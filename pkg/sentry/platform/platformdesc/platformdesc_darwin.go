@@ -20,4 +20,7 @@ func init() {
 	// hvf uses Hypervisor.framework, which has no device file. The Sentry
 	// binary needs the com.apple.security.hypervisor entitlement.
 	descs["hvf"] = Desc{}
+	// el1 is the platform of a Linux Sentry that runs at EL1 of a virtual
+	// machine. runsc starts that Sentry with the host layer.
+	descs["el1"] = Desc{}
 }

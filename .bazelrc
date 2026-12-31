@@ -29,6 +29,11 @@ build:macos --//vdso:darwin_host
 # macOS on Apple silicon uses 16K pages.
 build:macos --//tools/bazeldefs:page_size=16k
 
+# The Sentry that runs in a virtual machine on macOS is a Linux binary with
+# 4 KiB pages: bazel build --config=el1 //runsc/cmd/sentry:gvisor_sentry_el1
+build:el1 --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64
+build:el1 --//tools/bazeldefs:page_size=4k
+
 # Build with C++17.
 # com_google_protobuf is compiled with a few warnings.
 build --cxxopt=-std=c++17 --cxxopt=-Wno-error=maybe-uninitialized

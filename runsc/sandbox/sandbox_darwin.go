@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/console"
 	"gvisor.dev/gvisor/runsc/donation"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 	"gvisor.dev/gvisor/runsc/profile"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/runsc/starttime"
@@ -40,6 +41,10 @@ import (
 
 // errCheckpointNotSupported is returned by checkpoint and restore on darwin.
 var errCheckpointNotSupported = errors.New("checkpoint and restore are not supported on darwin")
+
+// el1Platform is the platform of a Linux Sentry that runs at EL1 of a
+// virtual machine.
+const el1Platform = "el1"
 
 // selfFDDir is the directory that lists the FDs of this process.
 const selfFDDir = "/dev/fd"
@@ -153,6 +158,24 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 
 	// Relay all the config flags to the sandbox process.
 	cmd := exec.Command(bootBinPath, conf.ToFlags()...)
+	if conf.Platform == el1Platform {
+		// The Sentry is a Linux binary. The host layer loads it at EL1 of
+		// a virtual machine, and gives it the arguments, the environment
+		// and the donated files.
+		hostPath, err := gvisorbinaries.EL1Host.Path()
+		if err != nil {
+			return fmt.Errorf("sidecar %q not usable: %w", gvisorbinaries.EL1Host.Name, err)
+		}
+		// The Sentry has the defaults of Linux. ToFlags gives only the
+		// flags that are not at the default of this binary, so give the
+		// flags with a default that is different on Linux.
+		flags := append(conf.ToFlags(),
+			"--platform="+conf.Platform,
+			"--directfs="+strconv.FormatBool(conf.DirectFS),
+			"--ignore-cgroups="+strconv.FormatBool(conf.IgnoreCgroups),
+		)
+		cmd = exec.Command(hostPath, append([]string{bootBinPath}, flags...)...)
+	}
 	cmd.SysProcAttr = &unix.SysProcAttr{
 		// Detach from this session, otherwise cmd will get SIGHUP and SIGCONT
 		// when re-parented.
@@ -227,6 +250,12 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return fmt.Errorf("opening device file for platform %q: %v", conf.Platform, err)
 	} else if deviceFile != nil {
 		donations.DonateAndClose("device-fd", deviceFile.ReleaseToFile("device file"))
+	}
+
+	if trace := os.Getenv("EL1_TRACE"); trace != "" && conf.Platform == el1Platform && conf.Debug {
+		// The host layer writes the system calls of the Sentry to this
+		// file.
+		cmd.Env = append(cmd.Env, "EL1_TRACE="+trace)
 	}
 
 	// Go only reads the first GODEBUG variable in the environment.
