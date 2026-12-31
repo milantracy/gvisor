@@ -82,5 +82,14 @@ $(OUT)/el1linux-sentry: el1linux/sentry-el1.patch | $(OUT)
 	cd $(GVISOR_GO) && (git apply --check $(CURDIR)/el1linux/sentry-el1.patch 2>/dev/null && git apply $(CURDIR)/el1linux/sentry-el1.patch || true)
 	cd $(GVISOR_GO) && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o $(CURDIR)/$@ ./runsc/cmd/sentry
 
+# The tests of the platform "el1": an application at EL0 under the test
+# binary at EL1.
+$(OUT)/el1-platform.test: el1linux/sentry-el1.patch | $(OUT)
+	cd $(GVISOR_GO) && (git apply --check $(CURDIR)/el1linux/sentry-el1.patch 2>/dev/null && git apply $(CURDIR)/el1linux/sentry-el1.patch || true)
+	cd $(GVISOR_GO) && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test -c -o $(CURDIR)/$@ ./pkg/sentry/platform/el1
+
+run-el1-platform: $(OUT)/el1linux $(OUT)/el1-platform.test
+	./$(OUT)/el1linux $(OUT)/el1-platform.test -test.v -test.bench . -test.cpu 1,4
+
 run-el1linux-sentry: $(OUT)/el1linux $(OUT)/el1linux-sentry
 	python3 -I el1linux/boot.py $(CURDIR)/$(OUT)/el1linux $(CURDIR)/$(OUT)/el1linux-sentry $(CURDIR)/$(OUT)/el1linux-boot

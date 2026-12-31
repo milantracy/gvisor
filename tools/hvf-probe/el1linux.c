@@ -61,6 +61,22 @@
 #define STUB_SIGRET 0x0                    // "mov x8, #139; svc #0"
 #define STUB_FLUSH 0x10                    // "tlbi vmalle1is; dsb ish; isb; hvc"
 #define HVC_FLUSHED 0x1f0
+#define UPPER_BASE (SYS_VA + 0x100000)     // Pages of the program for EL1 (el1_map_upper).
+#define UPPER_END (SYS_VA + (1ULL << 30))
+
+// System calls that only this layer has. A Sentry platform uses them to run
+// an application at EL0.
+//
+// el1_map_upper(addr, len, exec): maps the pages of [addr, addr+len) at a
+// second address in the upper half, for EL1 only, and returns that address.
+// The upper half does not change when the program changes TTBR0_EL1.
+//
+// el1_translate(addr, n, out): writes the guest-physical addresses of n
+// pages from addr to the array out.
+//
+// el1_alloc_contig(len): maps len bytes of new memory whose
+// guest-physical pages are adjacent, and returns the address.
+enum { L_el1_map_upper = 1000, L_el1_translate = 1001, L_el1_alloc_contig = 1002 };
 
 static uint8_t* ram;
 static FILE* trace;
@@ -92,7 +108,7 @@ enum {
 static _Atomic uint64_t sys_count[MAX_SYSNO];
 static _Atomic uint64_t sys_unknown[MAX_SYSNO];
 static _Atomic uint64_t threads_made = 1;
-static _Atomic uint64_t exits_total, demand_faults, flushes;
+static _Atomic uint64_t exits_total, demand_faults, flushes, irqs_injected;
 
 // Linux errno values.
 #define L_EPERM 1
@@ -165,6 +181,7 @@ struct gthread {
   _Atomic uint64_t pending;
   uint64_t alt_sp, alt_size;
   uint32_t alt_flags;
+  bool irq;  // A virtual IRQ is pending for the next run.
 };
 
 #define MAX_THREADS 4096
@@ -269,6 +286,7 @@ static uint64_t memfile_page(struct memfile* f, uint64_t n, bool create) {
 #define PTE_AF (1ULL << 10)
 #define PTE_SH (3ULL << 8)
 #define PTE_RO (1ULL << 7)
+#define PTE_NG (1ULL << 11)
 #define PTE_PXN (1ULL << 53)
 #define PTE_UXN (1ULL << 54)
 
@@ -277,7 +295,9 @@ static uint64_t pt_root;
 static uint64_t* pt(uint64_t ipa) { return (uint64_t*)(ram + ipa); }
 
 static uint64_t pte_attrs(int prot) {
-  uint64_t a = PTE_AF | PTE_SH | PTE_UXN | PTE_VALID;
+  // Not global: the program can use other page tables, with another ASID,
+  // for an application.
+  uint64_t a = PTE_AF | PTE_SH | PTE_NG | PTE_UXN | PTE_VALID;
   if (!(prot & 2)) a |= PTE_RO;
   if (!(prot & 4)) a |= PTE_PXN;
   return a;
@@ -668,6 +688,78 @@ static int64_t do_dontneed(struct gthread* t, uint64_t addr, uint64_t len) {
   return 0;
 }
 
+// ---- Services for a platform in the program.
+
+uint64_t sys_root;
+static uint64_t upper_next = UPPER_BASE;
+
+// Returns the entry for va in the upper half: 3 levels, 36 bits.
+static uint64_t* upper_pte(uint64_t va) {
+  uint64_t* t = pt(sys_root);
+  for (int shift = 30; shift > 12; shift -= 9) {
+    uint64_t* e = &t[(va >> shift) & (shift == 30 ? 0x3f : 0x1ff)];
+    if (!(*e & 1)) {
+      pool_used--;
+      *e = page_alloc() | PTE_VALID;
+    }
+    t = pt(*e & PTE_ADDR);
+  }
+  return &t[(va >> 12) & 0x1ff];
+}
+
+static int64_t do_map_upper(uint64_t addr, uint64_t len, bool exec) {
+  if ((addr & (PAGE - 1)) || len == 0) return -L_EINVAL;
+  len = round_up(len);
+  // Make the pages.
+  for (uint64_t o = 0; o < len; o += PAGE) {
+    if (!uptr(addr + o, true)) return -L_EFAULT;
+  }
+  pthread_mutex_lock(&mm_mu);
+  if (upper_next + len > UPPER_END) {
+    pthread_mutex_unlock(&mm_mu);
+    return -L_ENOMEM;
+  }
+  uint64_t base = upper_next;
+  upper_next += len;
+  for (uint64_t o = 0; o < len; o += PAGE) {
+    uint64_t* pte = pte_get(addr + o, false);
+    *upper_pte(base + o) = (*pte & PTE_ADDR) | PTE_AF | PTE_SH | PTE_UXN | (exec ? 0 : PTE_PXN) | PTE_VALID;
+  }
+  pthread_mutex_unlock(&mm_mu);
+  return (int64_t)base;
+}
+
+static int64_t do_translate(uint64_t addr, uint64_t n, uint64_t out) {
+  if (addr & (PAGE - 1)) return -L_EINVAL;
+  for (uint64_t i = 0; i < n; i++) {
+    uint8_t* p = uptr(addr + i * PAGE, false);
+    if (!p) return -L_EFAULT;
+    uint64_t ipa = (uint64_t)(p - ram);
+    if (!copy_out(out + i * 8, &ipa, 8)) return -L_EFAULT;
+  }
+  return 0;
+}
+
+static int64_t do_alloc_contig(uint64_t len) {
+  len = round_up(len);
+  pthread_mutex_lock(&mm_mu);
+  uint64_t addr = find_range(0, len);
+  if (addr == 0 || pool_next + len > RAM_SIZE) {
+    pthread_mutex_unlock(&mm_mu);
+    return -L_ENOMEM;
+  }
+  map_region(addr, addr + len, 3, NULL, 0);
+  // Take the pages first: pte_get can take pages for page tables.
+  uint64_t base = pool_next;
+  pool_next += len;
+  pool_used += len / PAGE;
+  for (uint64_t o = 0; o < len; o += PAGE) {
+    *pte_get(addr + o, true) = (base + o) | pte_attrs(3);
+  }
+  pthread_mutex_unlock(&mm_mu);
+  return (int64_t)addr;
+}
+
 // ---- File descriptors.
 
 enum fd_kind { FD_FREE, FD_HOST, FD_EVENT, FD_EPOLL, FD_MEMFD };
@@ -974,21 +1066,30 @@ static void post_signal(struct gthread* target, int sig) {
   pthread_kill(target->pthread, SIGUSR1);
 }
 
-// Gets the state of the program at the last exit. Returns false if the
-// vCPU is before the HVC of a vector, where a handler cannot start.
-static bool interrupted_state(hv_vcpu_t vcpu, uint64_t* pc, uint64_t* cpsr) {
-  uint64_t at;
+enum intr_state {
+  INTR_CLEAN,   // A handler can start. *pc and *cpsr have the state.
+  INTR_WAIT,    // Before the HVC of a vector: the vCPU exits again at once.
+  INTR_INJECT,  // In an application, or in code that enters or leaves one.
+};
+
+// Gets the state of the program at the last exit.
+static enum intr_state interrupted_state(hv_vcpu_t vcpu, uint64_t* pc, uint64_t* cpsr) {
+  uint64_t at, vbar;
   CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &at));
-  if (at - SYS_VA < 0x800) {
-    if ((at & 0x7f) != 4) return false;
-    // At the ERET of a vector: the state is in ELR_EL1 and SPSR_EL1.
-    CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, pc));
-    CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, cpsr));
-    return true;
-  }
-  *pc = at;
   CHECK(hv_vcpu_get_reg(vcpu, HV_REG_CPSR, cpsr));
-  return true;
+  if ((*cpsr & 0xf) != 5) return INTR_INJECT;
+  *pc = at;
+  if (at < SYS_VA) return INTR_CLEAN;
+  if (at - STUB_VA < STUB_FLUSH) return INTR_CLEAN;
+  // The program can have its own vectors. The vectors for EL1 have the
+  // code of this layer: "hvc; eret".
+  CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, &vbar));
+  if (at - vbar >= 0x400) return INTR_INJECT;
+  if ((at & 0x7f) != 4) return INTR_WAIT;
+  // At the ERET of a vector: the state is in ELR_EL1 and SPSR_EL1.
+  CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, pc));
+  CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, cpsr));
+  return (*cpsr & 0xf) == 5 && *pc < SYS_VA ? INTR_CLEAN : INTR_INJECT;
 }
 
 // Starts the handler of sig in thread t. pc and cpsr are the state to
@@ -1073,12 +1174,21 @@ static void sigreturn(struct gthread* t) {
 }
 
 // Starts the handler of a pending signal, if the thread can get one now.
+// If the thread is in an application, makes a virtual IRQ pending: the
+// vectors of the program get it, and the program comes back to its EL1
+// code.
 static void deliver_pending(struct gthread* t) {
   for (;;) {
     uint64_t ready = atomic_load(&t->pending) & ~t->mask;
     if (ready == 0) return;
     uint64_t pc, cpsr;
-    if (!interrupted_state(t->vcpu, &pc, &cpsr)) return;
+    enum intr_state st = interrupted_state(t->vcpu, &pc, &cpsr);
+    if (st == INTR_INJECT) {
+      CHECK(hv_vcpu_set_pending_interrupt(t->vcpu, HV_INTERRUPT_TYPE_IRQ, true));
+      t->irq = true;
+      atomic_fetch_add(&irqs_injected, 1);
+    }
+    if (st != INTR_CLEAN) return;
     int sig = __builtin_ctzll(ready) + 1;
     atomic_fetch_and(&t->pending, ~(1ULL << (sig - 1)));
     const int si_tkill = -6;
@@ -1092,9 +1202,9 @@ static void print_stats(void) {
           (unsigned long long)(pool_used * PAGE >> 20), nvma);
   fprintf(stderr, "# memory: %llu pages given on the first access, %llu TLB flushes\n",
           (unsigned long long)demand_faults, (unsigned long long)flushes);
-  fprintf(stderr, "# signals: %llu sent, %llu handlers started; %llu faults given to a handler\n",
+  fprintf(stderr, "# signals: %llu sent, %llu handlers started; %llu faults given to a handler; %llu IRQs\n",
           (unsigned long long)signals_sent, (unsigned long long)signals_delivered,
-          (unsigned long long)faults_delivered);
+          (unsigned long long)faults_delivered, (unsigned long long)irqs_injected);
   fprintf(stderr, "# system calls (number: count):");
   int kinds = 0;
   for (int i = 0; i < MAX_SYSNO; i++) {
@@ -1553,6 +1663,12 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
       probe_spawn(thread_main, c);
       return (int64_t)c->tid;
     }
+    case L_el1_map_upper:
+      return do_map_upper(a[0], a[1], a[2] != 0);
+    case L_el1_translate:
+      return do_translate(a[0], a[1], a[2]);
+    case L_el1_alloc_contig:
+      return do_alloc_contig(a[0]);
     case L_exit_group:
       print_stats();
       exit((int)a[0]);
@@ -1568,7 +1684,6 @@ static void vcpu_setup(hv_vcpu_t vcpu, struct gthread* t) {
   const uint64_t tcr = 16ULL | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |
                        (28ULL << 16) | (1ULL << 24) | (1ULL << 26) | (3ULL << 28) | (2ULL << 30) |
                        (1ULL << 32);
-  extern uint64_t sys_root;
   CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TCR_EL1, tcr));
   CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, pt_root));
   CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR1_EL1, sys_root));
@@ -1579,8 +1694,11 @@ static void vcpu_setup(hv_vcpu_t vcpu, struct gthread* t) {
     CHECK(hv_vcpu_set_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), t->x[i]));
   }
   CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, t->cpsr));
+  // All memory types are normal memory. The program can read its thread
+  // ID from TPIDR_EL1.
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MAIR_EL1, 0xffffffffffffffffULL));
+  CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL1, t->tid));
 }
-uint64_t sys_root;
 
 static void* thread_main(void* arg) {
   struct gthread* t = arg;
@@ -1598,6 +1716,10 @@ static void* thread_main(void* arg) {
     if (atomic_load(&t->pending) != 0) deliver_pending(t);
     CHECK(hv_vcpu_run(vcpu));
     atomic_fetch_add(&exits_total, 1);
+    if (t->irq) {
+      CHECK(hv_vcpu_set_pending_interrupt(vcpu, HV_INTERRUPT_TYPE_IRQ, false));
+      t->irq = false;
+    }
     if (ex->reason == HV_EXIT_REASON_VTIMER_ACTIVATED || ex->reason == HV_EXIT_REASON_CANCELED) {
       continue;
     }

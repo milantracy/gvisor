@@ -1,11 +1,11 @@
 # Applies to the "go" branch of gVisor at commit b7ef2534a0ae.
 
-diff --git a/pkg/sentry/platform/el1/el1.go b/pkg/sentry/platform/el1/el1.go
+diff --git a/pkg/sentry/platform/el1/address_space.go b/pkg/sentry/platform/el1/address_space.go
 new file mode 100644
-index 0000000000..0367e12242
+index 0000000000..e0172459fd
 --- /dev/null
-+++ b/pkg/sentry/platform/el1/el1.go
-@@ -0,0 +1,152 @@
++++ b/pkg/sentry/platform/el1/address_space.go
+@@ -0,0 +1,144 @@
 +// Copyright 2026 The gVisor Authors.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,74 +22,122 @@ index 0000000000..0367e12242
 +
 +//go:build linux && arm64
 +
-+// Package el1 is the skeleton of a platform for a Sentry that runs at EL1
-+// of a virtual machine. The application runs at EL0 of the same virtual
-+// machine.
-+//
-+// The skeleton lets the Sentry start. It cannot run an application: Switch
-+// and MapFile are not implemented.
 +package el1
 +
 +import (
-+	"gvisor.dev/gvisor/pkg/abi/linux"
++	"sync"
++
 +	pkgcontext "gvisor.dev/gvisor/pkg/context"
 +	"gvisor.dev/gvisor/pkg/hostarch"
-+	"gvisor.dev/gvisor/pkg/seccomp"
-+	"gvisor.dev/gvisor/pkg/sentry/arch"
++	"gvisor.dev/gvisor/pkg/ring0/pagetables"
 +	"gvisor.dev/gvisor/pkg/sentry/memmap"
 +	"gvisor.dev/gvisor/pkg/sentry/platform"
-+	"gvisor.dev/gvisor/pkg/sentry/platform/interrupt"
 +)
 +
-+// EL1 implements platform.Platform.
-+type EL1 struct {
-+	platform.MMapMinAddr
-+	platform.NoCPUPreemptionDetection
-+	platform.NoCPUNumbers
-+	platform.UseHostGlobalMemoryBarrier
-+
-+	cores int
-+}
-+
-+// SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
-+func (*EL1) SupportsAddressSpaceIO() bool { return false }
-+
-+// MapUnit implements platform.Platform.MapUnit.
-+func (*EL1) MapUnit() uint64 { return 0 }
-+
-+// MaxUserAddress implements platform.Platform.MaxUserAddress.
-+func (*EL1) MaxUserAddress() hostarch.Addr { return 1 << 47 }
-+
-+// NewAddressSpace implements platform.Platform.NewAddressSpace.
-+func (*EL1) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
-+	return &addressSpace{}, nil
-+}
-+
-+// NewContext implements platform.Platform.NewContext.
-+func (*EL1) NewContext(pkgcontext.Context) platform.Context { return &context{} }
-+
-+// SeccompInfo implements platform.Platform.SeccompInfo.
-+func (*EL1) SeccompInfo() platform.SeccompInfo {
-+	return platform.StaticSeccompInfo{PlatformName: "el1", Filters: seccomp.NewSyscallRules()}
-+}
-+
-+// ConcurrencyCount implements platform.Platform.ConcurrencyCount.
-+func (p *EL1) ConcurrencyCount() int { return p.cores }
-+
++// addressSpace implements platform.AddressSpace.
 +type addressSpace struct {
 +	platform.NoAddressSpaceIO
++
++	p *EL1
++
++	// mu protects the page tables.
++	mu    sync.Mutex
++	pt    *pagetables.PageTables
++	alloc allocator
++
++	// asid is the ASID of the address space. If it is maxASID, other
++	// address spaces can have the same ASID.
++	asid uint16
++
++	// ttbr is the value of TTBR0_EL1 for the application.
++	ttbr uint64
 +}
 +
 +// MapFile implements platform.AddressSpace.MapFile.
-+func (*addressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType, bool) error {
-+	panic("el1: MapFile is not implemented")
++func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
++	as.mu.Lock()
++	defer as.mu.Unlock()
++	bs, err := f.MapInternal(fr, hostarch.AccessType{Read: true, Write: at.Write})
++	if err != nil {
++		return err
++	}
++	mt := f.MemoryType()
++	inv := false
++	for !bs.IsEmpty() {
++		b := bs.Head()
++		bs = bs.Tail()
++		prev, err := as.mapLocked(addr, b.Addr(), uintptr(b.Len()), at, mt)
++		inv = inv || prev
++		if err != nil {
++			return err
++		}
++		addr += hostarch.Addr(b.Len())
++	}
++	if inv {
++		as.invalidate()
++	}
++	return nil
++}
++
++// mapLocked maps the pages of the Sentry at [virtual, virtual+length) to
++// addr in the application. It returns true if a mapping was there before.
++func (as *addressSpace) mapLocked(addr hostarch.Addr, virtual, length uintptr, at hostarch.AccessType, mt hostarch.MemoryType) (bool, error) {
++	opts := pagetables.MapOpts{AccessType: at, User: true, MemoryType: mt}
++	inv := false
++	var physical [64]uint64
++	for length > 0 {
++		n := length / hostarch.PageSize
++		if n > uintptr(len(physical)) {
++			n = uintptr(len(physical))
++		}
++		if err := translate(virtual, physical[:n]); err != nil {
++			return inv, err
++		}
++		// Map each range of adjacent pages with one call.
++		for i := uintptr(0); i < n; {
++			j := i + 1
++			for j < n && physical[j] == physical[j-1]+uint64(hostarch.PageSize) {
++				j++
++			}
++			if as.pt.Map(addr+hostarch.Addr(i*hostarch.PageSize), (j-i)*hostarch.PageSize, opts, uintptr(physical[i])) {
++				inv = true
++			}
++			i = j
++		}
++		addr += hostarch.Addr(n * hostarch.PageSize)
++		virtual += n * hostarch.PageSize
++		length -= n * hostarch.PageSize
++	}
++	return inv, nil
++}
++
++// invalidate removes the address space from the TLB of all vCPUs.
++func (as *addressSpace) invalidate() {
++	flushASID(uint64(as.asid) << 48)
++	as.alloc.Recycle()
 +}
 +
 +// Unmap implements platform.AddressSpace.Unmap.
-+func (*addressSpace) Unmap(hostarch.Addr, uint64) {}
++func (as *addressSpace) Unmap(addr hostarch.Addr, length uint64) {
++	as.mu.Lock()
++	defer as.mu.Unlock()
++	if as.pt.Unmap(addr, uintptr(length)) {
++		as.invalidate()
++	}
++}
 +
 +// Release implements platform.AddressSpace.Release.
-+func (*addressSpace) Release() {}
++func (as *addressSpace) Release() {
++	as.mu.Lock()
++	defer as.mu.Unlock()
++	flushASID(uint64(as.asid) << 48)
++	as.alloc.drain()
++	if as.asid != maxASID {
++		as.p.mu.Lock()
++		as.p.asidFree = append(as.p.asidFree, as.asid)
++		as.p.mu.Unlock()
++	}
++}
 +
 +// PreFork implements platform.AddressSpace.PreFork.
 +func (*addressSpace) PreFork() {}
@@ -102,15 +150,184 @@ index 0000000000..0367e12242
 +
 +// UserModifiedGS implements platform.AddressSpace.UserModifiedGS.
 +func (*addressSpace) UserModifiedGS(pkgcontext.Context, platform.MemoryManager) error { return nil }
+diff --git a/pkg/sentry/platform/el1/context_unsafe.go b/pkg/sentry/platform/el1/context_unsafe.go
+new file mode 100644
+index 0000000000..6cf2729e2b
+--- /dev/null
++++ b/pkg/sentry/platform/el1/context_unsafe.go
+@@ -0,0 +1,194 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
 +
++//go:build linux && arm64
++
++package el1
++
++import (
++	"fmt"
++	"sync/atomic"
++	"unsafe"
++
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	pkgcontext "gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/sentry/arch"
++	"gvisor.dev/gvisor/pkg/sentry/platform"
++	"gvisor.dev/gvisor/pkg/sentry/platform/interrupt"
++)
++
++//go:linkname entersyscall runtime.entersyscall
++func entersyscall()
++
++//go:linkname exitsyscall runtime.exitsyscall
++func exitsyscall()
++
++// Exception classes in ESR_EL1.
++const (
++	ecUnknown   = 0x00
++	ecSVC       = 0x15
++	ecInsnAbort = 0x20
++	ecPCAlign   = 0x22
++	ecDataAbort = 0x24
++	ecSPAlign   = 0x26
++	ecBRK       = 0x3c
++
++	// esrWnR is set in ESR_EL1 if a data abort is from a write.
++	esrWnR = 1 << 6
++)
++
++// context implements platform.Context.
 +type context struct {
 +	platform.NoCPUNumbers
++
++	p  *EL1
++	sp statePage
++
 +	interrupt interrupt.Forwarder
++	info      linux.SignalInfo
++}
++
++// enter runs the application until its next exception. The Go runtime sees
++// a system call, so that it does not wait for this goroutine when it must
++// stop all goroutines.
++//
++//go:nosplit
++func (c *context) enter() {
++	entersyscall()
++	enterApp(c.p.enter, c.sp.upper, c.p.vbar)
++	exitsyscall()
 +}
 +
 +// Switch implements platform.Context.Switch.
-+func (*context) Switch(pkgcontext.Context, platform.MemoryManager, *arch.Context64, int32) (*linux.SignalInfo, hostarch.AccessType, error) {
-+	panic("el1: Switch is not implemented")
++func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
++	as := mm.AddressSpace().(*addressSpace)
++	if !c.interrupt.Enable() {
++		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
++	}
++	st := c.sp.st
++	st.regs = ac.Regs.PtraceRegs
++	// The application runs at EL0 with interrupts on. It keeps its
++	// condition flags only.
++	st.regs.Pstate &= pstateNZCV
++	st.tpidr = ac.Regs.TPIDR_EL0
++	st.fp = uintptr(unsafe.Pointer(ac.FloatingPointData().BytePointer()))
++	st.appTTBR = as.ttbr
++	if as.asid == maxASID {
++		flushASID(maxASID << 48)
++	}
++
++	c.enter()
++
++	c.interrupt.Disable()
++	atomic.StoreUint32(&st.intr, 0)
++	ac.Regs.PtraceRegs = st.regs
++	ac.Regs.TPIDR_EL0 = st.tpidr
++
++	switch st.vec {
++	case vecSync:
++		return c.sync(st)
++	case vecIRQ:
++		// The host layer has a signal for this thread. A system call
++		// lets the thread get it.
++		unix.RawSyscall(unix.SYS_GETPID, 0, 0, 0)
++		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
++	case vecInterrupted:
++		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
++	default:
++		panic(fmt.Sprintf("el1: unexpected vector %d from the application, ESR %#x, PC %#x", st.vec, st.esr, st.regs.Pc))
++	}
++}
++
++// sync handles a synchronous exception of the application.
++func (c *context) sync(st *state) (*linux.SignalInfo, hostarch.AccessType, error) {
++	switch ec := st.esr >> 26; ec {
++	case ecSVC:
++		return nil, hostarch.NoAccess, nil
++	case ecDataAbort, ecInsnAbort:
++		at := hostarch.AccessType{
++			Read:    true,
++			Write:   ec == ecDataAbort && st.esr&esrWnR != 0,
++			Execute: ec == ecInsnAbort,
++		}
++		c.info = linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: linux.SEGV_MAPERR}
++		// Fault status 0b0001xx is a translation fault. The others are
++		// faults of an entry that is there.
++		if st.esr&0x3c != 0x04 {
++			c.info.Code = linux.SEGV_ACCERR
++		}
++		c.info.SetAddr(st.far)
++		return &c.info, at, platform.ErrContextSignal
++	case ecBRK:
++		c.info = linux.SignalInfo{Signo: int32(linux.SIGTRAP), Code: linux.TRAP_BRKPT}
++		c.info.SetAddr(st.regs.Pc)
++		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
++	case ecPCAlign, ecSPAlign:
++		c.info = linux.SignalInfo{Signo: int32(linux.SIGBUS), Code: 1 /* BUS_ADRALN */}
++		c.info.SetAddr(st.far)
++		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
++	default:
++		c.info = linux.SignalInfo{Signo: int32(linux.SIGILL), Code: 1 /* ILL_ILLOPC */}
++		c.info.SetAddr(st.regs.Pc)
++		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
++	}
++}
++
++// NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
++//
++// The code that enters the application writes the thread ID and then reads
++// intr. This function writes intr and then reads the thread ID. Thus one of
++// the two sees the other.
++func (c *context) NotifyInterrupt() {
++	st := c.sp.st
++	atomic.StoreUint32(&st.intr, 1)
++	if tid := atomic.LoadUint32(&st.tid); tid != 0 {
++		unix.Tgkill(c.p.pid, int(tid), unix.SIGURG)
++	}
++}
++
++// Interrupt implements platform.Context.Interrupt.
++func (c *context) Interrupt() { c.interrupt.NotifyInterrupt() }
++
++// Preempt implements platform.Context.Preempt.
++func (c *context) Preempt() { c.interrupt.Preempt() }
++
++// Release implements platform.Context.Release.
++func (c *context) Release() {
++	c.p.mu.Lock()
++	c.p.states = append(c.p.states, c.sp)
++	c.p.mu.Unlock()
 +}
 +
 +// PullFullState implements platform.Context.PullFullState.
@@ -118,15 +335,6 @@ index 0000000000..0367e12242
 +
 +// FullStateChanged implements platform.Context.FullStateChanged.
 +func (*context) FullStateChanged() {}
-+
-+// Interrupt implements platform.Context.Interrupt.
-+func (c *context) Interrupt() { c.interrupt.NotifyInterrupt() }
-+
-+// Preempt implements platform.Context.Preempt.
-+func (*context) Preempt() {}
-+
-+// Release implements platform.Context.Release.
-+func (*context) Release() {}
 +
 +// PrepareSleep implements platform.Context.PrepareSleep.
 +func (*context) PrepareSleep() {}
@@ -142,12 +350,214 @@ index 0000000000..0367e12242
 +
 +// PrepareExit implements platform.Context.PrepareExit.
 +func (*context) PrepareExit() {}
+diff --git a/pkg/sentry/platform/el1/el1.go b/pkg/sentry/platform/el1/el1.go
+new file mode 100644
+index 0000000000..29796c2dba
+--- /dev/null
++++ b/pkg/sentry/platform/el1/el1.go
+@@ -0,0 +1,212 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build linux && arm64
++
++// Package el1 is a platform for a Sentry that runs at EL1 of a virtual
++// machine. The application runs at EL0 of the same virtual machine. A system
++// call of the application goes to the Sentry with no exit of the virtual
++// machine.
++//
++// A host layer below the Sentry does the Linux system calls of the Sentry.
++// It owns the page tables of the Sentry (TTBR0_EL1 while the Sentry runs)
++// and the upper half of the address space (TTBR1_EL1). The platform needs
++// three more calls from that layer:
++//
++//   - map pages of the Sentry at a second address in the upper half. The
++//     upper half does not change when TTBR0_EL1 changes, so the vectors and
++//     the state of a context are there;
++//   - get the guest-physical address of pages of the Sentry, to write
++//     application page tables;
++//   - get memory whose guest-physical pages are adjacent, for page tables.
++//
++// Switch loads the application state and the application page tables, and
++// enters EL0 with ERET. An exception from EL0 goes to the vectors of the
++// platform, which save the state and return to Switch.
++//
++// To interrupt a context, the platform sends a signal to the thread. If the
++// thread is in the application, the host layer makes a virtual IRQ pending,
++// and the IRQ vector returns to Switch.
++package el1
++
++import (
++	"fmt"
++	"sync"
++
++	"golang.org/x/sys/unix"
++	pkgcontext "gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/ring0"
++	"gvisor.dev/gvisor/pkg/ring0/pagetables"
++	"gvisor.dev/gvisor/pkg/seccomp"
++	"gvisor.dev/gvisor/pkg/sentry/platform"
++)
++
++// System calls of the host layer.
++const (
++	sysMapUpper    = 1000
++	sysTranslate   = 1001
++	sysAllocContig = 1002
++)
++
++const (
++	// maxASID is the largest ASID. All address spaces that do not get an
++	// ASID of their own use it.
++	maxASID = 0xff
++
++	// stateChunk is the number of context state pages that the platform
++	// maps in one call.
++	stateChunk = 16
++)
++
++// EL1 implements platform.Platform.
++type EL1 struct {
++	platform.MMapMinAddr
++	platform.NoCPUPreemptionDetection
++	platform.NoCPUNumbers
++	platform.UseHostGlobalMemoryBarrier
++
++	cores int
++	pid   int
++
++	// vbar is the address of the vectors, and enter is the address of the
++	// code that enters the application. Both are in the upper half.
++	vbar, enter uintptr
++
++	// kernelTTBR is the value of TTBR0_EL1 for the Sentry.
++	kernelTTBR uint64
++
++	pages pagePool
++
++	mu sync.Mutex
++	// asidNext is the next ASID that no address space had. asidFree has
++	// the ASIDs that address spaces released.
++	asidNext uint16
++	asidFree []uint16
++	// states has free context state pages: the address for the Sentry and
++	// the address in the upper half.
++	states []statePage
++}
++
++type statePage struct {
++	st    *state
++	upper uintptr
++}
++
++// New returns a new platform.
++func New(opts platform.Options) (*EL1, error) {
++	p := &EL1{
++		cores:      opts.ApplicationCores,
++		pid:        unix.Getpid(),
++		kernelTTBR: readTTBR0(),
++		asidNext:   1,
++	}
++	if p.cores <= 0 {
++		p.cores = 1
++	}
++	code, err := unix.Mmap(-1, 0, int(hostarch.PageSize), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANONYMOUS|unix.MAP_PRIVATE)
++	if err != nil {
++		return nil, fmt.Errorf("cannot map the stub code: %w", err)
++	}
++	enterOffset := writeStub(code)
++	upper, err := mapUpper(code, true)
++	if err != nil {
++		return nil, fmt.Errorf("cannot map the stub code in the upper half: %w", err)
++	}
++	p.vbar = upper
++	p.enter = upper + enterOffset
++	return p, nil
++}
++
++// SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
++func (*EL1) SupportsAddressSpaceIO() bool { return false }
++
++// MapUnit implements platform.Platform.MapUnit.
++func (*EL1) MapUnit() uint64 { return 0 }
++
++// MaxUserAddress implements platform.Platform.MaxUserAddress.
++func (*EL1) MaxUserAddress() hostarch.Addr { return hostarch.Addr(ring0.MaximumUserAddress) }
++
++// NewAddressSpace implements platform.Platform.NewAddressSpace.
++func (p *EL1) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
++	as := &addressSpace{p: p}
++	as.alloc.pages = &p.pages
++	as.pt = pagetables.New(&as.alloc)
++	p.mu.Lock()
++	switch {
++	case len(p.asidFree) > 0:
++		as.asid = p.asidFree[len(p.asidFree)-1]
++		p.asidFree = p.asidFree[:len(p.asidFree)-1]
++	case p.asidNext < maxASID:
++		as.asid = p.asidNext
++		p.asidNext++
++	default:
++		as.asid = maxASID
++	}
++	p.mu.Unlock()
++	as.ttbr = as.pt.TTBR0_EL1(false, as.asid)
++	return as, nil
++}
++
++// NewContext implements platform.Platform.NewContext.
++func (p *EL1) NewContext(pkgcontext.Context) platform.Context {
++	c := &context{p: p}
++	c.interrupt.Dst = c
++	p.mu.Lock()
++	if len(p.states) == 0 {
++		mem, err := unix.Mmap(-1, 0, stateChunk*int(hostarch.PageSize), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANONYMOUS|unix.MAP_PRIVATE)
++		if err != nil {
++			panic(fmt.Sprintf("el1: cannot map context state: %v", err))
++		}
++		upper, err := mapUpper(mem, false)
++		if err != nil {
++			panic(fmt.Sprintf("el1: cannot map context state in the upper half: %v", err))
++		}
++		for i := 0; i < stateChunk; i++ {
++			p.states = append(p.states, statePage{
++				st:    stateAt(mem, i*int(hostarch.PageSize)),
++				upper: upper + uintptr(i)*hostarch.PageSize,
++			})
++		}
++	}
++	c.sp = p.states[len(p.states)-1]
++	p.states = p.states[:len(p.states)-1]
++	p.mu.Unlock()
++	*c.sp.st = state{kTTBR: p.kernelTTBR}
++	return c
++}
++
++// SeccompInfo implements platform.Platform.SeccompInfo.
++func (*EL1) SeccompInfo() platform.SeccompInfo {
++	return platform.StaticSeccompInfo{PlatformName: "el1", Filters: seccomp.NewSyscallRules()}
++}
++
++// ConcurrencyCount implements platform.Platform.ConcurrencyCount.
++func (p *EL1) ConcurrencyCount() int { return p.cores }
 +
 +type constructor struct{}
 +
 +// New implements platform.Constructor.New.
 +func (constructor) New(opts platform.Options) (platform.Platform, error) {
-+	return &EL1{cores: opts.ApplicationCores}, nil
++	return New(opts)
 +}
 +
 +// PrecompiledSeccompInfo implements platform.Constructor.PrecompiledSeccompInfo.
@@ -158,6 +568,1021 @@ index 0000000000..0367e12242
 +func init() {
 +	platform.Register("el1", constructor{})
 +}
+diff --git a/pkg/sentry/platform/el1/el1_arm64.s b/pkg/sentry/platform/el1/el1_arm64.s
+new file mode 100644
+index 0000000000..b45696fac3
+--- /dev/null
++++ b/pkg/sentry/platform/el1/el1_arm64.s
+@@ -0,0 +1,58 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build linux && arm64
++
++#include "textflag.h"
++
++// Offsets in state. See stub_unsafe.go.
++#define STATE_KSP 0x140
++#define STATE_KG  0x148
++#define STATE_KFP 0x150
++#define STATE_KLR 0x158
++
++// func enterApp(enter, st, vbar uintptr)
++//
++// enterApp sets the vectors, saves the registers that Go code needs in the
++// state at st, and jumps to the enter code with st in R0. The stub code
++// returns to the caller of enterApp.
++TEXT ·enterApp(SB),NOSPLIT,$0-24
++	MOVD vbar+16(FP), R2
++	MSR R2, VBAR_EL1
++	ISB $15
++	MOVD enter+0(FP), R1
++	MOVD st+8(FP), R0
++	MOVD RSP, R2
++	MOVD R2, STATE_KSP(R0)
++	MOVD g, STATE_KG(R0)
++	MOVD R29, STATE_KFP(R0)
++	MOVD R30, STATE_KLR(R0)
++	JMP (R1)
++
++// func readTTBR0() uint64
++TEXT ·readTTBR0(SB),NOSPLIT,$0-8
++	MRS TTBR0_EL1, R0
++	MOVD R0, ret+0(FP)
++	RET
++
++// func flushASID(asid uint64)
++//
++// flushASID removes all entries of the ASID in bits 48 to 63 of asid from
++// the TLB of all vCPUs.
++TEXT ·flushASID(SB),NOSPLIT,$0-8
++	MOVD asid+0(FP), R0
++	WORD $0xd5088340 // tlbi aside1is, x0
++	WORD $0xd5033b9f // dsb ish
++	ISB $15
++	RET
+diff --git a/pkg/sentry/platform/el1/el1_test.go b/pkg/sentry/platform/el1/el1_test.go
+new file mode 100644
+index 0000000000..8687d165b4
+--- /dev/null
++++ b/pkg/sentry/platform/el1/el1_test.go
+@@ -0,0 +1,484 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build linux && arm64
++
++package el1
++
++import (
++	"os"
++	"runtime"
++	"sync"
++	"testing"
++	"time"
++	"unsafe"
++
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/memutil"
++	"gvisor.dev/gvisor/pkg/sentry/arch"
++	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
++	"gvisor.dev/gvisor/pkg/sentry/platform"
++	"gvisor.dev/gvisor/pkg/sentry/usage"
++)
++
++const (
++	codeAddr = 0x400000
++	dataAddr = 0x600000
++	pageSize = 4096
++)
++
++// Instructions of the test programs.
++const (
++	insnSVC       = 0xd4000001 // svc #0
++	insnAddX0     = 0x91000400 // add x0, x0, #1
++	insnFmovD1X0  = 0x9e670001 // fmov d1, x0
++	insnLdrX1X2   = 0xf9400041 // ldr x1, [x2]
++	insnStrX1X2   = 0xf9000041 // str x1, [x2]
++	insnBSelf     = 0x14000000 // b .
++	insnBBack2    = 0x17fffffe // b .-8
++	insnBBack1    = 0x17ffffff // b .-4
++	insnMrsTPIDR3 = 0xd53bd043 // mrs x3, tpidr_el0
++)
++
++var (
++	platformOnce sync.Once
++	testPlatform *EL1
++)
++
++func newPlatform(t testing.TB) *EL1 {
++	platformOnce.Do(func() {
++		p, err := New(platform.Options{ApplicationCores: 4})
++		if err != nil {
++			t.Fatalf("New: %v", err)
++		}
++		testPlatform = p
++	})
++	return testPlatform
++}
++
++// testMM implements the part of platform.MemoryManager that Switch uses.
++type testMM struct {
++	platform.MemoryManager
++	as *addressSpace
++}
++
++func (m *testMM) AddressSpace() platform.AddressSpace { return m.as }
++
++// app is an application: an address space with a code page and a data
++// page, and a context.
++type app struct {
++	t    testing.TB
++	mm   *testMM
++	c    *context
++	ac   *arch.Context64
++	code []uint32
++	data []uint64
++}
++
++func newPages(t testing.TB, n int) []byte {
++	mem, err := unix.Mmap(-1, 0, n*pageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANONYMOUS|unix.MAP_PRIVATE)
++	if err != nil {
++		t.Fatalf("mmap: %v", err)
++	}
++	return mem
++}
++
++func (a *app) mapPages(addr hostarch.Addr, mem []byte, at hostarch.AccessType) {
++	a.mm.as.mu.Lock()
++	defer a.mm.as.mu.Unlock()
++	inv, err := a.mm.as.mapLocked(addr, uintptr(unsafe.Pointer(&mem[0])), uintptr(len(mem)), at, hostarch.MemoryTypeWriteBack)
++	if err != nil {
++		a.t.Fatalf("mapLocked: %v", err)
++	}
++	if inv {
++		a.mm.as.invalidate()
++	}
++}
++
++func newApp(t testing.TB, program ...uint32) *app {
++	p := newPlatform(t)
++	as, err := p.NewAddressSpace(platform.AddressSpaceOptions{})
++	if err != nil {
++		t.Fatalf("NewAddressSpace: %v", err)
++	}
++	a := &app{t: t, mm: &testMM{as: as.(*addressSpace)}, c: p.NewContext(nil).(*context), ac: arch.New(arch.ARM64)}
++	code, data := newPages(t, 1), newPages(t, 1)
++	a.code = unsafe.Slice((*uint32)(unsafe.Pointer(&code[0])), pageSize/4)
++	a.data = unsafe.Slice((*uint64)(unsafe.Pointer(&data[0])), pageSize/8)
++	copy(a.code, program)
++	a.mapPages(codeAddr, code, hostarch.ReadExecute)
++	a.mapPages(dataAddr, data, hostarch.ReadWrite)
++	a.ac.Regs.Pc = codeAddr
++	a.ac.Regs.Sp = dataAddr + pageSize
++	t.Cleanup(func() {
++		a.c.Release()
++		a.mm.as.Release()
++	})
++	return a
++}
++
++func (a *app) run() (*linux.SignalInfo, hostarch.AccessType, error) {
++	return a.c.Switch(nil, a.mm, a.ac, 0)
++}
++
++// syscall runs the application to its next system call.
++func (a *app) syscall() {
++	a.t.Helper()
++	if info, _, err := a.run(); err != nil {
++		st := a.c.sp.st
++		_, phys, size, opts := a.mm.as.pt.Lookup(hostarch.Addr(st.far).RoundDown(), false)
++		a.t.Fatalf("Switch: got %v (signal %d, code %d, address %#x, PC %#x, ESR %#x, TTBR0 %#x; page tables have %#x, size %#x, %+v), want a system call", err, info.Signo, info.Code, info.Addr(), a.ac.Regs.Pc, st.esr, st.appTTBR, phys, size, opts)
++	}
++}
++
++// fault runs the application to its next fault and checks the fault.
++func (a *app) fault(addr uint64, write bool, code int32) {
++	a.t.Helper()
++	info, at, err := a.run()
++	if err != platform.ErrContextSignal {
++		a.t.Fatalf("Switch: got %v, want a signal", err)
++	}
++	if info.Signo != int32(linux.SIGSEGV) || info.Addr() != addr || info.Code != code || at.Write != write {
++		a.t.Errorf("fault: got signal %d, code %d, address %#x, access %v; want SIGSEGV, code %d, address %#x, write %t", info.Signo, info.Code, info.Addr(), at, code, addr, write)
++	}
++}
++
++// TestRegisters checks that the application gets all registers, and that
++// the Sentry gets them back.
++func TestRegisters(t *testing.T) {
++	a := newApp(t, insnSVC, insnBBack1)
++	fp := []byte(*a.ac.FloatingPointData())
++	for round := uint64(0); round < 1000; round++ {
++		for i := range a.ac.Regs.Regs {
++			a.ac.Regs.Regs[i] = round<<32 | uint64(i)<<8 | 0x5a
++		}
++		a.ac.Regs.Sp = dataAddr + 0x800 + round*16
++		a.ac.Regs.Pstate = 0x60000000 // Z and C.
++		a.ac.Regs.TPIDR_EL0 = 0x1234500000 + round
++		for i := 16; i < len(fp); i++ {
++			fp[i] = byte(uint64(i) + round)
++		}
++		fp[0], fp[8+2] = byte(round&0x1f), byte(round&3)<<6 // FPSR flags, FPCR rounding mode.
++		want := *a.ac
++		wantFP := append([]byte(nil), fp...)
++		a.ac.Regs.Pc = codeAddr
++
++		a.syscall()
++
++		if a.ac.Regs.Pc != codeAddr+4 {
++			t.Fatalf("round %d: PC is %#x, want %#x", round, a.ac.Regs.Pc, codeAddr+4)
++		}
++		a.ac.Regs.Pc = want.Regs.Pc
++		if a.ac.Regs != want.Regs {
++			t.Fatalf("round %d: registers changed:\n got %+v\nwant %+v", round, a.ac.Regs, want.Regs)
++		}
++		if string(fp) != string(wantFP) {
++			t.Fatalf("round %d: the floating-point state changed", round)
++		}
++	}
++}
++
++// TestApplicationState checks that the Sentry sees the changes that the
++// application makes.
++func TestApplicationState(t *testing.T) {
++	a := newApp(t, insnAddX0, insnFmovD1X0, insnMrsTPIDR3, insnSVC, 0x17fffffc /* b .-16 */)
++	fp := []byte(*a.ac.FloatingPointData())
++	a.ac.Regs.TPIDR_EL0 = 77
++	for i := uint64(1); i <= 100; i++ {
++		a.syscall()
++		d1 := *(*uint64)(unsafe.Pointer(&fp[16+16]))
++		if a.ac.Regs.Regs[0] != i || d1 != i || a.ac.Regs.Regs[3] != 77 {
++			t.Fatalf("after %d rounds: X0 is %d, D1 is %d, X3 is %d", i, a.ac.Regs.Regs[0], d1, a.ac.Regs.Regs[3])
++		}
++		// Go code of the test used floating-point registers in between.
++		_ = float64(i) * 1.5
++	}
++}
++
++// TestFaults checks the faults of the application, and that the application
++// cannot get access to memory of the Sentry.
++func TestFaults(t *testing.T) {
++	a := newApp(t, insnLdrX1X2, insnSVC, insnStrX1X2, insnSVC, insnBSelf)
++	const other = 0x700000
++
++	// A page that is not there.
++	a.ac.Regs.Regs[2] = other + 8
++	a.fault(other+8, false, linux.SEGV_MAPERR)
++	if a.ac.Regs.Pc != codeAddr {
++		t.Errorf("PC after the fault is %#x, want %#x", a.ac.Regs.Pc, codeAddr)
++	}
++	// The Sentry maps the page read-only, and the load works.
++	page := newPages(t, 1)
++	*(*uint64)(unsafe.Pointer(&page[8])) = 0xfeedface
++	a.mapPages(other, page, hostarch.Read)
++	a.syscall()
++	if a.ac.Regs.Regs[1] != 0xfeedface {
++		t.Errorf("load: got %#x, want 0xfeedface", a.ac.Regs.Regs[1])
++	}
++	// A store to the read-only page.
++	a.ac.Regs.Regs[1] = 0xabcd
++	a.fault(other+8, true, linux.SEGV_ACCERR)
++	a.mapPages(other, page, hostarch.ReadWrite)
++	a.syscall()
++	if got := *(*uint64)(unsafe.Pointer(&page[8])); got != 0xabcd {
++		t.Errorf("store: the page has %#x, want 0xabcd", got)
++	}
++	// The Sentry removes the page.
++	a.mm.as.Unmap(other, pageSize)
++	a.ac.Regs.Pc = codeAddr
++	a.fault(other+8, false, linux.SEGV_MAPERR)
++
++	// Memory of the Sentry: a Go variable, the state of the context at
++	// its address in the Sentry and in the upper half, and the vectors.
++	secret := new(uint64)
++	*secret = 0x5ec4e7
++	for _, addr := range []uint64{
++		uint64(uintptr(unsafe.Pointer(secret))),
++		uint64(uintptr(unsafe.Pointer(a.c.sp.st))),
++		uint64(a.c.sp.upper),
++		uint64(a.c.p.vbar),
++	} {
++		a.ac.Regs.Pc = codeAddr
++		a.ac.Regs.Regs[1] = 0
++		a.ac.Regs.Regs[2] = addr
++		info, _, err := a.run()
++		if err != platform.ErrContextSignal || info.Signo != int32(linux.SIGSEGV) || info.Addr() != addr {
++			t.Errorf("load from Sentry address %#x: got %v, %+v; want SIGSEGV at the address", addr, err, info)
++		}
++		if a.ac.Regs.Regs[1] != 0 {
++			t.Errorf("load from Sentry address %#x: the application got %#x", addr, a.ac.Regs.Regs[1])
++		}
++	}
++	runtime.KeepAlive(secret)
++}
++
++// TestAddressSpaces checks that two address spaces with different pages at
++// one address do not see the page of the other.
++func TestAddressSpaces(t *testing.T) {
++	var apps [3]*app
++	for i := range apps {
++		apps[i] = newApp(t, insnLdrX1X2, insnSVC, insnBBack2)
++		apps[i].data[0] = uint64(1000 + i)
++		apps[i].ac.Regs.Regs[2] = dataAddr
++	}
++	for round := 0; round < 100; round++ {
++		for i, a := range apps {
++			a.data[0] = uint64(1000*round + i)
++			a.syscall()
++			if got := a.ac.Regs.Regs[1]; got != uint64(1000*round+i) {
++				t.Fatalf("round %d, application %d: got %d", round, i, got)
++			}
++		}
++	}
++}
++
++// TestMemoryFile maps pages of a memory file of the Sentry with MapFile,
++// as the memory manager of the Sentry does.
++func TestMemoryFile(t *testing.T) {
++	fd, err := memutil.CreateMemFD("el1-test", 0)
++	if err != nil {
++		t.Fatalf("CreateMemFD: %v", err)
++	}
++	mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(fd), "el1-test"), pgalloc.MemoryFileOpts{})
++	if err != nil {
++		t.Fatalf("NewMemoryFile: %v", err)
++	}
++	defer mf.Destroy()
++	const pages = 300
++	fr, err := mf.Allocate(pages*pageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
++	if err != nil {
++		t.Fatalf("Allocate: %v", err)
++	}
++	// The application stores X1 to each page, and loads it again.
++	a := newApp(t, insnStrX1X2, insnLdrX1X2, insnSVC, 0x17fffffd /* b .-12 */)
++	const base = 0x10000000
++	if err := a.mm.as.MapFile(base, mf, fr, hostarch.ReadWrite, false); err != nil {
++		t.Fatalf("MapFile: %v", err)
++	}
++	for i := uint64(0); i < pages; i++ {
++		a.ac.Regs.Regs[1] = 0xa000 + i
++		a.ac.Regs.Regs[2] = base + i*pageSize + 16
++		a.syscall()
++	}
++	// The Sentry sees the stores in its mapping of the file.
++	bs, err := mf.MapInternal(fr, hostarch.Read)
++	if err != nil {
++		t.Fatalf("MapInternal: %v", err)
++	}
++	i := uint64(0)
++	for !bs.IsEmpty() {
++		b := bs.Head()
++		bs = bs.Tail()
++		for off := 0; off < b.Len(); off += pageSize {
++			if got := *(*uint64)(unsafe.Pointer(b.Addr() + uintptr(off) + 16)); got != 0xa000+i {
++				t.Fatalf("page %d of the file has %#x, want %#x", i, got, 0xa000+i)
++			}
++			i++
++		}
++	}
++	if i != pages {
++		t.Fatalf("the Sentry sees %d pages, want %d", i, pages)
++	}
++}
++
++// TestInterrupt checks that Interrupt stops an application that does not
++// make system calls.
++func TestInterrupt(t *testing.T) {
++	a := newApp(t, insnBSelf)
++	// An interrupt before Switch.
++	a.c.Interrupt()
++	if _, _, err := a.run(); err != platform.ErrContextInterrupt {
++		t.Fatalf("Switch after Interrupt: got %v, want ErrContextInterrupt", err)
++	}
++	for i := 0; i < 50; i++ {
++		go func() {
++			time.Sleep(time.Duration(i%5) * time.Millisecond)
++			a.c.Interrupt()
++		}()
++		start := time.Now()
++		if _, _, err := a.run(); err != platform.ErrContextInterrupt {
++			t.Fatalf("round %d: got %v, want ErrContextInterrupt", i, err)
++		}
++		if d := time.Since(start); d > time.Second {
++			t.Fatalf("round %d: the interrupt took %v", i, d)
++		}
++		if a.ac.Regs.Pc != codeAddr {
++			t.Fatalf("round %d: PC is %#x", i, a.ac.Regs.Pc)
++		}
++	}
++}
++
++// TestInterruptRace sends interrupts at all points of Switch.
++func TestInterruptRace(t *testing.T) {
++	a := newApp(t, insnSVC, insnBBack1)
++	done := make(chan struct{})
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for {
++			select {
++			case <-done:
++				return
++			default:
++				a.c.Interrupt()
++				runtime.Gosched()
++			}
++		}
++	}()
++	calls, interrupts := 0, 0
++	for i := 0; i < 200000; i++ {
++		if i%100 == 0 {
++			// With one CPU, let the other goroutine run.
++			runtime.Gosched()
++		}
++		switch _, _, err := a.run(); err {
++		case nil:
++			calls++
++		case platform.ErrContextInterrupt:
++			interrupts++
++		default:
++			t.Fatalf("Switch: %v", err)
++		}
++	}
++	close(done)
++	wg.Wait()
++	t.Logf("%d system calls, %d interrupts", calls, interrupts)
++	if calls == 0 || interrupts == 0 {
++		t.Errorf("want system calls and interrupts")
++	}
++}
++
++// TestGarbageCollection checks that the Go runtime can stop all goroutines
++// while an application runs.
++func TestGarbageCollection(t *testing.T) {
++	a := newApp(t, insnBSelf)
++	done := make(chan time.Duration)
++	go func() {
++		start := time.Now()
++		for i := 0; i < 20; i++ {
++			runtime.GC()
++		}
++		d := time.Since(start)
++		a.c.Interrupt()
++		done <- d
++	}()
++	if _, _, err := a.run(); err != platform.ErrContextInterrupt {
++		t.Fatalf("Switch: got %v, want ErrContextInterrupt", err)
++	}
++	t.Logf("20 garbage collections while the application was in a loop: %v", <-done)
++}
++
++// TestConcurrent runs applications on many threads.
++func TestConcurrent(t *testing.T) {
++	const n = 8
++	var wg sync.WaitGroup
++	for i := 0; i < n; i++ {
++		a := newApp(t, insnAddX0, insnLdrX1X2, insnSVC, 0x17fffffd /* b .-12 */)
++		a.data[0] = uint64(i)
++		a.ac.Regs.Regs[2] = dataAddr
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for k := uint64(1); k <= 50000; k++ {
++				if _, _, err := a.run(); err != nil {
++					t.Errorf("application %d: %v", i, err)
++					return
++				}
++				if a.ac.Regs.Regs[0] != k || a.ac.Regs.Regs[1] != uint64(i) {
++					t.Errorf("application %d, call %d: X0 is %d, X1 is %d", i, k, a.ac.Regs.Regs[0], a.ac.Regs.Regs[1])
++					return
++				}
++			}
++		}()
++	}
++	wg.Wait()
++}
++
++// BenchmarkSyscall measures one system call of the application: Switch
++// enters the application, and the application comes back.
++func BenchmarkSyscall(b *testing.B) {
++	a := newApp(b, insnSVC, insnBBack1)
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		a.benchCall(b)
++	}
++}
++
++// benchCall runs the application to its next system call. A signal of the
++// Go runtime for the thread can interrupt the application.
++func (a *app) benchCall(b *testing.B) {
++	for {
++		switch _, _, err := a.run(); err {
++		case nil:
++			return
++		case platform.ErrContextInterrupt:
++		default:
++			b.Fatalf("Switch: %v", err)
++		}
++	}
++}
++
++// BenchmarkSyscallParallel is BenchmarkSyscall with one application for
++// each thread.
++func BenchmarkSyscallParallel(b *testing.B) {
++	b.RunParallel(func(pb *testing.PB) {
++		a := newApp(b, insnSVC, insnBBack1)
++		for pb.Next() {
++			a.benchCall(b)
++		}
++	})
++}
+diff --git a/pkg/sentry/platform/el1/memory_unsafe.go b/pkg/sentry/platform/el1/memory_unsafe.go
+new file mode 100644
+index 0000000000..aa11f53553
+--- /dev/null
++++ b/pkg/sentry/platform/el1/memory_unsafe.go
+@@ -0,0 +1,193 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build linux && arm64
++
++package el1
++
++import (
++	"sync"
++	"sync/atomic"
++	"unsafe"
++
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/ring0/pagetables"
++)
++
++// mapUpper maps the pages of mem in the upper half and returns the address.
++func mapUpper(mem []byte, exec bool) (uintptr, error) {
++	var e uintptr
++	if exec {
++		e = 1
++	}
++	addr, _, errno := unix.RawSyscall(sysMapUpper, uintptr(unsafe.Pointer(&mem[0])), uintptr(len(mem)), e)
++	if errno != 0 {
++		return 0, errno
++	}
++	return addr, nil
++}
++
++// translate writes the guest-physical addresses of the len(out) pages from
++// addr to out.
++func translate(addr uintptr, out []uint64) error {
++	if _, _, errno := unix.RawSyscall(sysTranslate, addr, uintptr(len(out)), uintptr(unsafe.Pointer(&out[0]))); errno != 0 {
++		return errno
++	}
++	return nil
++}
++
++func stateAt(mem []byte, offset int) *state {
++	return (*state)(unsafe.Pointer(&mem[offset]))
++}
++
++const (
++	// chunkSize is the size of the memory that the pool gets in one call.
++	chunkSize = 2 << 20
++
++	maxChunks = 512
++)
++
++// chunk is memory whose guest-physical pages are adjacent.
++type chunk struct {
++	virtual, physical uintptr
++}
++
++// pagePool has pages for page tables. The translation between the address
++// of a page and its guest-physical address needs no call and no lock.
++type pagePool struct {
++	mu      sync.Mutex
++	chunks  [maxChunks]chunk
++	nchunks atomic.Int32
++	free    []*pagetables.PTEs
++}
++
++// alloc returns a zero page.
++func (pp *pagePool) alloc() *pagetables.PTEs {
++	pp.mu.Lock()
++	defer pp.mu.Unlock()
++	if len(pp.free) == 0 {
++		n := pp.nchunks.Load()
++		if n == maxChunks {
++			panic("el1: too much page table memory")
++		}
++		addr, _, errno := unix.RawSyscall(sysAllocContig, chunkSize, 0, 0)
++		if errno != 0 {
++			panic("el1: cannot get memory for page tables: " + errno.Error())
++		}
++		var physical [1]uint64
++		if err := translate(addr, physical[:]); err != nil {
++			panic("el1: cannot translate page table memory: " + err.Error())
++		}
++		pp.chunks[n] = chunk{virtual: addr, physical: uintptr(physical[0])}
++		pp.nchunks.Store(n + 1)
++		for off := uintptr(0); off < chunkSize; off += hostarch.PageSize {
++			pp.free = append(pp.free, (*pagetables.PTEs)(unsafe.Pointer(addr+off)))
++		}
++	}
++	ptes := pp.free[len(pp.free)-1]
++	pp.free = pp.free[:len(pp.free)-1]
++	return ptes
++}
++
++// release takes back pages. The pages must be zero.
++func (pp *pagePool) release(ptes []*pagetables.PTEs) {
++	pp.mu.Lock()
++	pp.free = append(pp.free, ptes...)
++	pp.mu.Unlock()
++}
++
++//go:nosplit
++func (pp *pagePool) physicalFor(ptes *pagetables.PTEs) uintptr {
++	addr := uintptr(unsafe.Pointer(ptes))
++	n := int(pp.nchunks.Load())
++	for i := 0; i < n; i++ {
++		if c := &pp.chunks[i]; addr-c.virtual < chunkSize {
++			return c.physical + (addr - c.virtual)
++		}
++	}
++	panic("el1: not a page table page")
++}
++
++//go:nosplit
++func (pp *pagePool) lookup(physical uintptr) *pagetables.PTEs {
++	n := int(pp.nchunks.Load())
++	for i := 0; i < n; i++ {
++		if c := &pp.chunks[i]; physical-c.physical < chunkSize {
++			return (*pagetables.PTEs)(unsafe.Pointer(c.virtual + (physical - c.physical)))
++		}
++	}
++	panic("el1: not a page table address")
++}
++
++// allocator implements pagetables.Allocator for one address space.
++type allocator struct {
++	pages *pagePool
++
++	// used has all pages that the address space got from the pool.
++	used []*pagetables.PTEs
++
++	// pool has pages that the address space can use again.
++	pool []*pagetables.PTEs
++
++	// freed has pages that the page tables do not use now. A TLB can
++	// still have their content.
++	freed []*pagetables.PTEs
++}
++
++// NewPTEs implements pagetables.Allocator.NewPTEs.
++func (a *allocator) NewPTEs() *pagetables.PTEs {
++	if n := len(a.pool); n > 0 {
++		ptes := a.pool[n-1]
++		a.pool = a.pool[:n-1]
++		return ptes
++	}
++	ptes := a.pages.alloc()
++	a.used = append(a.used, ptes)
++	return ptes
++}
++
++// PhysicalFor implements pagetables.Allocator.PhysicalFor.
++//
++//go:nosplit
++func (a *allocator) PhysicalFor(ptes *pagetables.PTEs) uintptr {
++	return a.pages.physicalFor(ptes)
++}
++
++// LookupPTEs implements pagetables.Allocator.LookupPTEs.
++//
++//go:nosplit
++func (a *allocator) LookupPTEs(physical uintptr) *pagetables.PTEs {
++	return a.pages.lookup(physical)
++}
++
++// FreePTEs implements pagetables.Allocator.FreePTEs.
++func (a *allocator) FreePTEs(ptes *pagetables.PTEs) {
++	a.freed = append(a.freed, ptes)
++}
++
++// Recycle implements pagetables.Allocator.Recycle.
++func (a *allocator) Recycle() {
++	a.pool = append(a.pool, a.freed...)
++	a.freed = a.freed[:0]
++}
++
++// drain gives all pages back to the pool of the platform.
++func (a *allocator) drain() {
++	for _, ptes := range a.used {
++		*ptes = pagetables.PTEs{}
++	}
++	a.pages.release(a.used)
++	a.used, a.pool, a.freed = nil, nil, nil
++}
+diff --git a/pkg/sentry/platform/el1/stub_unsafe.go b/pkg/sentry/platform/el1/stub_unsafe.go
+new file mode 100644
+index 0000000000..47aa9f9c9a
+--- /dev/null
++++ b/pkg/sentry/platform/el1/stub_unsafe.go
+@@ -0,0 +1,229 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build linux && arm64
++
++package el1
++
++import (
++	"unsafe"
++
++	"gvisor.dev/gvisor/pkg/abi/linux"
++)
++
++// state is the memory that the stub code uses for one context. SP_EL1
++// points to it while the application runs. Its page is also in the upper
++// half, because the stub code uses it with the application page tables.
++type state struct {
++	regs    linux.PtraceRegs // 0x000: X0 to X30, SP, PC, PSTATE.
++	tpidr   uint64           // 0x110
++	esr     uint64           // 0x118
++	far     uint64           // 0x120
++	vec     uint64           // 0x128
++	appTTBR uint64           // 0x130
++	kTTBR   uint64           // 0x138
++	kSP     uint64           // 0x140: registers of the Go code.
++	kG      uint64           // 0x148
++	kFP     uint64           // 0x150
++	kLR     uint64           // 0x158
++	fp      uintptr          // 0x160: the floating-point state of the application.
++	intr    uint32           // 0x168: not zero: do not enter the application.
++	tid     uint32           // 0x16c: the thread that is in the application, or 0.
++}
++
++// Offsets in state.
++const (
++	offSP      = 0x0f8
++	offPC      = 0x100
++	offTPIDR   = 0x110
++	offESR     = 0x118
++	offVec     = 0x128
++	offAppTTBR = 0x130
++	offKTTBR   = 0x138
++	offKSP     = 0x140
++	offKG      = 0x148
++	offKFP     = 0x150
++	offFP      = 0x160
++	offIntr    = 0x168
++	offTID     = 0x16c
++)
++
++func init() {
++	var s state
++	if unsafe.Offsetof(s.tpidr) != offTPIDR || unsafe.Offsetof(s.vec) != offVec ||
++		unsafe.Offsetof(s.kSP) != offKSP || unsafe.Offsetof(s.fp) != offFP ||
++		unsafe.Offsetof(s.tid) != offTID {
++		panic("el1: the offsets of state are wrong")
++	}
++}
++
++// Values of state.vec.
++const (
++	vecSync        = 0 // Synchronous exception from EL0.
++	vecIRQ         = 1
++	vecFIQ         = 2
++	vecSError      = 3
++	vecInterrupted = 4 // The stub code did not enter the application.
++)
++
++// pstateNZCV has the condition flags of PSTATE.
++const pstateNZCV = 0xf0000000
++
++// System registers, as the fields of MRS and MSR.
++const (
++	sysSPEL0   = 3<<19 | 0<<16 | 4<<12 | 1<<8 | 0<<5
++	sysELREL1  = 3<<19 | 0<<16 | 4<<12 | 0<<8 | 1<<5
++	sysSPSREL1 = 3<<19 | 0<<16 | 4<<12 | 0<<8 | 0<<5
++	sysESREL1  = 3<<19 | 0<<16 | 5<<12 | 2<<8 | 0<<5
++	sysFAREL1  = 3<<19 | 0<<16 | 6<<12 | 0<<8 | 0<<5
++	sysTTBR0   = 3<<19 | 0<<16 | 2<<12 | 0<<8 | 0<<5
++	sysTPIDR0  = 3<<19 | 3<<16 | 13<<12 | 0<<8 | 2<<5
++	sysTPIDR1  = 3<<19 | 0<<16 | 13<<12 | 0<<8 | 4<<5
++	sysFPCR    = 3<<19 | 3<<16 | 4<<12 | 4<<8 | 0<<5
++	sysFPSR    = 3<<19 | 3<<16 | 4<<12 | 4<<8 | 1<<5
++)
++
++const (
++	regSP      = 31 // As a base register.
++	regZR      = 31 // As a data register.
++	insnISB    = 0xd5033fdf
++	insnDMB    = 0xd5033bbf // dmb ish
++	insnERET   = 0xd69f03e0
++	insnRET    = 0xd65f03c0
++	insnMovSP0 = 0x9100001f // mov sp, x0
++	insnMovSP1 = 0x9100003f // mov sp, x1
++)
++
++func insnSTP(a, b, base, off uint32) uint32  { return 0xa9000000 | (off/8)<<15 | b<<10 | base<<5 | a }
++func insnLDP(a, b, base, off uint32) uint32  { return 0xa9400000 | (off/8)<<15 | b<<10 | base<<5 | a }
++func insnSTR(t, base, off uint32) uint32     { return 0xf9000000 | (off/8)<<10 | base<<5 | t }
++func insnLDR(t, base, off uint32) uint32     { return 0xf9400000 | (off/8)<<10 | base<<5 | t }
++func insnSTRW(t, base, off uint32) uint32    { return 0xb9000000 | (off/4)<<10 | base<<5 | t }
++func insnLDRW(t, base, off uint32) uint32    { return 0xb9400000 | (off/4)<<10 | base<<5 | t }
++func insnSTPQ(a, b, base, off uint32) uint32 { return 0xad000000 | (off/16)<<15 | b<<10 | base<<5 | a }
++func insnLDPQ(a, b, base, off uint32) uint32 { return 0xad400000 | (off/16)<<15 | b<<10 | base<<5 | a }
++func insnMRS(t, reg uint32) uint32           { return 0xd5200000 | reg | t }
++func insnMSR(reg, t uint32) uint32           { return 0xd5000000 | reg | t }
++func insnMOVZ(d, imm uint32) uint32          { return 0xd2800000 | imm<<5 | d }
++func insnHVC(imm uint32) uint32              { return 0xd4000002 | imm<<5 }
++
++// insnB returns a branch from the instruction at index from to the
++// instruction at index to.
++func insnB(from, to int) uint32 { return 0x14000000 | uint32(to-from)&0x3ffffff }
++
++// insnCBNZW returns "cbnz w<t>" from index from to index to.
++func insnCBNZW(t uint32, from, to int) uint32 {
++	return 0x35000000 | (uint32(to-from)&0x7ffff)<<5 | t
++}
++
++const (
++	vectorSize  = 0x80
++	vectorCount = 16
++
++	// hvcVectorBase is the immediate of the HVC in vector 0. The host
++	// layer handles the exceptions of EL1 code: vector 4 is a system call
++	// or a fault of the Sentry.
++	hvcVectorBase = 0x100
++)
++
++// writeStub writes the vectors and the code that enters and leaves the
++// application to page. It returns the offset of the enter code, which gets
++// the address of the state in X0.
++func writeStub(page []byte) uintptr {
++	code := unsafe.Slice((*uint32)(unsafe.Pointer(&page[0])), len(page)/4)
++	save := vectorCount * vectorSize / 4
++	for n := 0; n < vectorCount; n++ {
++		at := n * vectorSize / 4
++		if n >= 8 && n < 12 {
++			// From EL0: keep X0 and X1, and go to the save code with
++			// the vector number.
++			code[at] = insnSTP(0, 1, regSP, 0)
++			code[at+1] = insnMOVZ(0, uint32(n-8))
++			code[at+2] = insnB(at+2, save)
++			continue
++		}
++		code[at] = insnHVC(hvcVectorBase + uint32(n))
++		code[at+1] = insnERET
++	}
++
++	// The save code. X0 is the vector number.
++	c := make([]uint32, 0, 256)
++	for r := uint32(2); r < 30; r += 2 {
++		c = append(c, insnSTP(r, r+1, regSP, r*8))
++	}
++	c = append(c,
++		insnSTR(30, regSP, 30*8),
++		insnSTR(0, regSP, offVec),
++		insnMRS(0, sysSPEL0), insnSTR(0, regSP, offSP),
++		insnMRS(0, sysELREL1), insnMRS(1, sysSPSREL1), insnSTP(0, 1, regSP, offPC),
++		insnMRS(0, sysTPIDR0), insnSTR(0, regSP, offTPIDR),
++		insnMRS(0, sysESREL1), insnMRS(1, sysFAREL1), insnSTP(0, 1, regSP, offESR),
++		// The page tables of the Sentry.
++		insnLDR(0, regSP, offKTTBR), insnMSR(sysTTBR0, 0), insnISB,
++		// The floating-point state is in memory of the Sentry.
++		insnLDR(1, regSP, offFP),
++		insnMRS(2, sysFPSR), insnMRS(3, sysFPCR), insnSTP(2, 3, 1, 0),
++	)
++	for r := uint32(0); r < 32; r += 2 {
++		c = append(c, insnSTPQ(r, r+1, 1, 16+r*16))
++	}
++	// Go code needs the default FPCR.
++	c = append(c, insnMSR(sysFPCR, regZR))
++	// The tail: go back to the Go code that called enterApp.
++	tail := save + len(c)
++	c = append(c,
++		insnSTRW(regZR, regSP, offTID),
++		insnLDP(29, 30, regSP, offKFP),
++		insnLDR(28, regSP, offKG),
++		insnLDR(1, regSP, offKSP), insnMovSP1,
++		insnRET,
++	)
++	// An interrupt came before the application started.
++	interrupted := save + len(c)
++	c = append(c, insnMOVZ(1, vecInterrupted), insnSTR(1, regSP, offVec))
++	c = append(c, insnB(save+len(c), tail))
++
++	// The enter code. X0 is the address of the state.
++	enter := save + len(c)
++	c = append(c,
++		insnMovSP0,
++		insnMRS(1, sysTPIDR1), insnSTRW(1, regSP, offTID),
++		insnDMB,
++		insnLDRW(1, regSP, offIntr),
++	)
++	c = append(c, insnCBNZW(1, save+len(c), interrupted))
++	c = append(c,
++		insnLDR(1, regSP, offFP),
++		insnLDP(2, 3, 1, 0), insnMSR(sysFPSR, 2), insnMSR(sysFPCR, 3),
++	)
++	for r := uint32(0); r < 32; r += 2 {
++		c = append(c, insnLDPQ(r, r+1, 1, 16+r*16))
++	}
++	c = append(c,
++		insnLDR(1, regSP, offTPIDR), insnMSR(sysTPIDR0, 1),
++		insnLDP(1, 2, regSP, offPC), insnMSR(sysELREL1, 1), insnMSR(sysSPSREL1, 2),
++		insnLDR(1, regSP, offSP), insnMSR(sysSPEL0, 1),
++		// The page tables of the application.
++		insnLDR(1, regSP, offAppTTBR), insnMSR(sysTTBR0, 1), insnISB,
++	)
++	for r := uint32(2); r < 30; r += 2 {
++		c = append(c, insnLDP(r, r+1, regSP, r*8))
++	}
++	c = append(c, insnLDR(30, regSP, 30*8), insnLDP(0, 1, regSP, 0), insnERET)
++	if save+len(c) > len(code) {
++		panic("el1: the stub code is too long")
++	}
++	copy(code[save:], c)
++	return uintptr(enter * 4)
++}
+diff --git a/pkg/sentry/platform/el1/stubs.go b/pkg/sentry/platform/el1/stubs.go
+new file mode 100644
+index 0000000000..973f15e854
+--- /dev/null
++++ b/pkg/sentry/platform/el1/stubs.go
+@@ -0,0 +1,21 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build linux && arm64
++
++package el1
++
++func enterApp(enter, st, vbar uintptr)
++func readTTBR0() uint64
++func flushASID(asid uint64)
 diff --git a/pkg/sentry/platform/platformdesc/platformdesc.go b/pkg/sentry/platform/platformdesc/platformdesc.go
 index 48f4725d44..3af8c4b801 100644
 --- a/pkg/sentry/platform/platformdesc/platformdesc.go
