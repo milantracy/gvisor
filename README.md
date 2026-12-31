@@ -171,8 +171,8 @@ numpy and pandas), `node` (with `npm` and Express), `golang`, `nginx`,
 `redis` and `postgres`. Some images need more setup than with Docker: DNS,
 capabilities, a writable root filesystem, and the file owners of the image.
 
-60 of the gVisor system call test binaries (about 3100 test cases) run on
-macOS. Two test cases fail, and the cause of each is in the test binaries.
+60 of the gVisor system call test binaries (about 3200 test cases) run on
+macOS. One test case fails: `epoll` on a character device of the host.
 
 See [the compatibility list](COMPATIBILITY-MACOS.md) for the images that we
 tried, the system call tests, the results, and the setup that each image
@@ -197,7 +197,6 @@ and `$TMPDIR/runsc` if not.
     application, and does not give memory back to macOS before the sandbox
     stops.
 -   `gvisor_hvf_host` is new C code that has had no review.
--   A sandbox with more than one container is not tested.
 
 ## Not supported on macOS yet
 

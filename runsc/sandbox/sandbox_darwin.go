@@ -328,7 +328,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 
 	nextFD = donations.Transfer(cmd, nextFD)
+	if err := checkNotDirectories(cmd.ExtraFiles); err != nil {
+		return err
+	}
 
+	// Files passed with --pass-fd may be directories.
 	_ = donation.DonateAndTransferCustomFiles(cmd, nextFD, args.PassFiles)
 
 	// Add container ID as the last argument.

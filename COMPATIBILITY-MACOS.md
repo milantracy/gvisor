@@ -50,9 +50,15 @@ Also tested:
 -   An access to a mapped page after the file became shorter: the
     application gets `SIGBUS`.
 
+-   A sandbox with three containers (`alpine`, `python`, `redis`): each
+    has its own files, they share the network, and one can stop without
+    an effect on the others.
+-   `--network=none`: only loopback.
+-   300 starts of an `alpine` container with one HTTP request each, one
+    after the other: no failures, 38 s.
+
 Not tested on this branch: `debian`, `busybox` and `hello-world` (they
-passed with the earlier design), and a sandbox with more than one
-container.
+passed with the earlier design).
 
 ## System call tests
 
@@ -67,20 +73,17 @@ scripts and the setup are in
 | Item | Value |
 |---|---|
 | Date | 2026-12-31 |
+| Test binaries | Built from the source of this branch |
 | Network | `--network=none` |
-| Cases | 3092 |
-| Pass | 2992 |
-| Fail | 2 |
-| Skip | 98 (the tests skip these cases on gVisor, or on this platform) |
+| Cases | 3242 |
+| Pass | 3150 |
+| Fail | 1 |
+| Skip | 91 (the tests skip these cases on gVisor, or on this platform) |
 
-The two failures have their cause in the test binaries, which are from an
-earlier state of the source:
-
--   `ExecTest.Setpgid`: gVisor changed `setpgid` for a session leader, and
-    changed the test with it. The old test expects the old behavior.
--   `PrctlTest.OrphansReparentedToSubreaper`: its helper program was built
-    for 16 KiB pages and prints a warning on 4 KiB pages, which the test
-    does not expect in the output.
+The failure is `EpollTest.WatchOpenRandomDevice`. The test uses `epoll` on
+the `/dev/random` of the host, with
+`--character-device-policy=passthrough`. The host program uses `kqueue`
+for `epoll`, and `kqueue` on macOS does not take this device.
 
 The setup is the same as the Linux test runner (`//test/runner`), with
 these differences:
@@ -90,68 +93,70 @@ these differences:
     variants of each test (for example with `add_overlay` or `fuse`) do
     not run.
 -   `time_test` has no cases on `arm64`.
+-   Of the runner options for one test, only `add_host_random` (for
+    `epoll_test`) is there.
 
 | Binary | Pass | Skip | Fail |
 |---|---|---|---|
 | `brk_test` | 1 | 0 | 0 |
 | `chmod_test` | 19 | 0 | 0 |
 | `clock_gettime_test` | 10 | 0 | 0 |
-| `clock_nanosleep_test` | 14 | 0 | 0 |
+| `clock_nanosleep_test` | 17 | 0 | 0 |
 | `dup_test` | 11 | 0 | 0 |
-| `epoll_test` | 23 | 0 | 0 |
+| `epoll_test` | 36 | 0 | 1 |
 | `eventfd_test` | 11 | 0 | 0 |
-| `exec_test` | 72 | 0 | 1 |
+| `exec_test` | 79 | 0 | 0 |
 | `exit_test` | 6 | 0 | 0 |
-| `fcntl_test` | 96 | 0 | 0 |
-| `fork_test` | 22 | 0 | 0 |
-| `futex_test` | 65 | 0 | 0 |
+| `fcntl_test` | 97 | 0 | 0 |
+| `fork_test` | 24 | 0 | 0 |
+| `futex_test` | 69 | 0 | 0 |
 | `getdents_test` | 23 | 0 | 0 |
-| `getrandom_test` | 1 | 0 | 0 |
+| `getrandom_test` | 3 | 0 | 0 |
 | `itimer_test` | 4 | 0 | 0 |
 | `kill_test` | 13 | 0 | 0 |
-| `link_test` | 23 | 0 | 0 |
-| `lseek_test` | 15 | 0 | 0 |
-| `madvise_test` | 18 | 0 | 0 |
+| `link_test` | 27 | 0 | 0 |
+| `lseek_test` | 23 | 0 | 0 |
+| `madvise_test` | 19 | 0 | 0 |
 | `mkdir_test` | 7 | 0 | 0 |
-| `mmap_test` | 118 | 0 | 0 |
-| `mremap_test` | 33 | 0 | 0 |
+| `mmap_test` | 120 | 0 | 0 |
+| `mremap_test` | 36 | 0 | 0 |
 | `munmap_test` | 3 | 0 | 0 |
-| `open_create_test` | 16 | 0 | 0 |
-| `open_test` | 38 | 0 | 0 |
+| `open_create_test` | 18 | 0 | 0 |
+| `open_test` | 42 | 1 | 0 |
 | `pipe_test` | 156 | 4 | 0 |
 | `poll_test` | 25 | 0 | 0 |
 | `ppoll_test` | 9 | 0 | 0 |
-| `prctl_test` | 12 | 0 | 1 |
+| `prctl_test` | 13 | 0 | 0 |
 | `pread64_test` | 12 | 0 | 0 |
-| `proc_test` | 157 | 0 | 0 |
-| `pty_test` | 121 | 1 | 0 |
+| `proc_test` | 169 | 0 | 0 |
+| `pty_test` | 125 | 1 | 0 |
 | `pwrite64_test` | 11 | 0 | 0 |
 | `read_test` | 8 | 0 | 0 |
 | `readv_test` | 32 | 0 | 0 |
-| `rename_test` | 44 | 0 | 0 |
+| `rename_test` | 59 | 0 | 0 |
 | `rlimits_test` | 7 | 0 | 0 |
 | `sched_yield_test` | 1 | 0 | 0 |
 | `select_test` | 9 | 0 | 0 |
-| `sigaction_test` | 7 | 0 | 0 |
+| `sigaction_test` | 10 | 0 | 0 |
 | `sigaltstack_test` | 5 | 0 | 0 |
 | `signalfd_test` | 19 | 0 | 0 |
-| `sigprocmask_test` | 8 | 0 | 0 |
-| `socket_unix_pair_test` | 831 | 82 | 0 |
+| `sigprocmask_test` | 11 | 0 | 0 |
+| `socket_unix_pair_test` | 875 | 74 | 0 |
 | `socket_unix_stream_test` | 216 | 0 | 0 |
-| `stat_test` | 57 | 0 | 0 |
+| `stat_test` | 61 | 0 | 0 |
 | `statfs_test` | 9 | 0 | 0 |
 | `symlink_test` | 33 | 0 | 0 |
-| `tcp_socket_test` | 186 | 4 | 0 |
+| `tcp_socket_test` | 194 | 4 | 0 |
 | `time_test` | 0 | 0 | 0 |
 | `timerfd_test` | 28 | 0 | 0 |
-| `truncate_test` | 11 | 0 | 0 |
+| `truncate_test` | 16 | 0 | 0 |
 | `udp_socket_test` | 159 | 5 | 0 |
 | `uidgid_test` | 26 | 0 | 0 |
 | `uname_test` | 4 | 0 | 0 |
 | `unlink_test` | 22 | 1 | 0 |
-| `vdso_clock_gettime_test` | 2 | 0 | 0 |
+| `vdso_clock_gettime_test` | 3 | 0 | 0 |
 | `vfork_test` | 4 | 0 | 0 |
-| `wait_test` | 64 | 0 | 0 |
+| `wait_test` | 66 | 0 | 0 |
 | `write_test` | 35 | 1 | 0 |
 
 ## Problems found and fixed

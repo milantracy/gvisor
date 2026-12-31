@@ -62,8 +62,20 @@ ENV = [
 ]
 
 
+# The tests that test/syscalls/BUILD runs with add_host_random: the host
+# /dev/random is a bind mount at its usual path.
+HOST_RANDOM = {"epoll_test"}
+
+
+def host_random(args):
+    return os.path.basename(args[0]) in HOST_RANDOM
+
+
 def spec(args):
     caps = ALL_CAPS
+    mounts = [{"destination": "/tmp", "type": "tmpfs"}]
+    if host_random(args):
+        mounts.append({"destination": "/dev/random", "source": "/dev/random", "type": "bind"})
     return {
         "ociVersion": "1.0.0",
         "process": {
@@ -77,7 +89,7 @@ def spec(args):
         # The same values as testutil.NewSpecWithArgs and test/runner.
         "hostname": "runsc-test-hostname",
         "domainname": "runsc-test-domain",
-        "mounts": [{"destination": "/tmp", "type": "tmpfs"}],
+        "mounts": mounts,
         "linux": {},
     }
 
@@ -91,7 +103,10 @@ def run(name, args, timeout):
     cid = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:200]
     # The runsc flags of test/runner that apply on macOS.
     cmd = [RUNSC, "--root=" + ROOT, "--platform=" + PLATFORM, "--network=none", "--allow-suid", "--net-raw",
-           "--allow-packet-socket-write=true", "--watchdog-action=panic", "run", "--bundle", bundle, cid]
+           "--allow-packet-socket-write=true", "--watchdog-action=panic"]
+    if host_random(args):
+        cmd.append("--character-device-policy=passthrough")
+    cmd += ["run", "--bundle", bundle, cid]
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=timeout)

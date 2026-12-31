@@ -34,7 +34,8 @@ TARGETS=$(for t in ${TESTS}; do printf "//test/syscalls/linux:%s " "${t}"; done)
 make build TARGETS="${TARGETS}" >"${OUT}/build.log" 2>&1 || true
 grep -q "Build completed successfully" "${OUT}/build.log" || { tail -20 "${OUT}/build.log"; exit 1; }
 
-C=$(docker ps --filter ancestor=gvisor.dev/images/builder --format '{{.Names}}' | head -1)
+# The build container of this checkout has the checkout as a mount.
+C=$(docker ps --filter "volume=${REPO}" --filter name=gvisor-bazel- --format '{{.Names}}' | head -1)
 [[ -n "${C}" ]] || { echo "no build container" >&2; exit 1; }
 docker exec "${C}" bash -c "
   set -euo pipefail
@@ -43,20 +44,6 @@ docker exec "${C}" bash -c "
   O=/tmp/macos-sct-runfiles
   rm -rf \$O; mkdir -p \$O/_main
   for t in ${TESTS}; do cp -rLn \$B/\$t.runfiles/_main/. \$O/_main/; done
-"
-
-# The guest has 16 KiB pages. Go test helpers that use gVisor's hostarch
-# must be built for the same page size.
-make build OPTIONS="--//tools/bazeldefs:page_size=16k" TARGETS=//test/cmd/test_app >"${OUT}/build16k.log" 2>&1 || true
-grep -q "Build completed successfully" "${OUT}/build16k.log" || { tail -20 "${OUT}/build16k.log"; exit 1; }
-
-docker exec "${C}" bash -c "
-  set -euo pipefail
-  cd '${REPO}'
-  O=/tmp/macos-sct-runfiles
-  A=\$(grep -l 'non-16K host' \$(readlink -f bazel-bin)/test/cmd/test_app/test_app_/test_app)
-  mkdir -p \$O/_main/test/cmd/test_app/test_app_
-  cp -f \$A \$O/_main/test/cmd/test_app/test_app_/test_app
   tar -C \$O -cf /tmp/macos-sct-runfiles.tar .
 "
 docker cp "${C}:/tmp/macos-sct-runfiles.tar" "${OUT}/runfiles.tar"

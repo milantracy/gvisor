@@ -61,9 +61,19 @@ func CopySpec(spec *specs.Spec) (*os.File, error) {
 
 // OpenRegularFile opens the regular file at path for reading.
 //
-// darwin has no O_PATH. The open uses O_NONBLOCK so that a FIFO can't block
-// it, and the file's type is checked on the opened FD.
+// darwin has no O_PATH, so the file's type is checked by path before the
+// open, and the opened FD is checked to be the same file. The check by path
+// keeps the open from a device node, unless the file changes between the
+// check and the open. The open uses O_NONBLOCK so that a FIFO can't block it
+// in that case.
 func OpenRegularFile(path string) (*os.File, error) {
+	var pre unix.Stat_t
+	if err := unix.Stat(path, &pre); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if pre.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode: %#o)", pre.Mode)}
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -73,9 +83,9 @@ func OpenRegularFile(path string) (*os.File, error) {
 		f.Close()
 		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Dev != pre.Dev || st.Ino != pre.Ino {
 		f.Close()
-		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode: %#o)", st.Mode)}
+		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not the regular file that was checked (mode: %#o)", st.Mode)}
 	}
 	// O_NONBLOCK was only for open(2).
 	if err := unix.SetNonblock(int(f.Fd()), false); err != nil {
