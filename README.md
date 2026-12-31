@@ -198,9 +198,6 @@ later. Known problems:
 -   The virtual machine has 16 GiB of memory for the Sentry and the
     application, and does not give memory back to macOS before the sandbox
     stops.
--   One time in the tests, before a change that is in this branch, the
-    host program stopped in a file write in the macOS kernel and could not
-    be stopped (see the [security model](SECURITY-MACOS.md)).
 
 ## Compatibility
 

@@ -55,7 +55,7 @@ the same as in the table above, on the same Mac.
 | Image | Test | Result |
 |---|---|---|
 | `alpine:3.20` | `apk update`, `apk add curl jq git`, HTTPS request with `curl` | Pass |
-| `python:3.13-slim` | `pip install numpy pandas requests`; numpy linear algebra, pandas, HTTPS with `requests`, `multiprocessing` with 4 processes | Pass in 15 of 15 runs with the host program of this branch. One earlier run did not end (see the [security model](SECURITY-MACOS.md#the-el1-platform)) |
+| `python:3.13-slim` | `pip install numpy pandas requests`; numpy linear algebra, pandas, HTTPS with `requests`, `multiprocessing` with 4 processes | Pass in 15 of 15 runs. One earlier run did not end, because of [a macOS problem with file writes](SECURITY-MACOS.md#a-macos-problem-with-file-writes) that the branch now avoids |
 | `python:3.13-slim` | `ThreadingHTTPServer` with 32 client threads, 3000 requests | Pass. 876 to 2137 requests/s in 6 runs (`hvf` on the same day: 323 to 972 requests/s in 4 runs) |
 | `node:22-slim` | `npm install express`; Express server with 200 requests, `worker_threads`, `crypto`, `zlib`, HTTPS with `fetch` | Pass |
 | `golang:1.23-alpine` | `go get` of a module, `go build`, a program with 1000 goroutines and HTTPS, `go test strings` | Pass |

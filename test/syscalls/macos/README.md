@@ -51,3 +51,9 @@ JOBS=6 ~/path/to/repo/test/syscalls/macos/run.py ~/runsc-mac/runsc rootfs out \
 
 `PLATFORM=el1` in the environment of `run.py` runs the tests on the `el1`
 platform. The default is `hvf`.
+
+`selfwrite.py` is a test for one macOS problem (see "A macOS problem with
+file writes" in [SECURITY-MACOS.md](../../../SECURITY-MACOS.md)). Run it
+with `python3` in a container of a Python image, with a writable root. If
+the Sentry has the problem, the sandbox process stays until the Mac starts
+again.

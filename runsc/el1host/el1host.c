@@ -471,7 +471,9 @@ static void window_release(uint64_t ipa, uint64_t span) {
 // hostfile_mu keeps the system calls that read, write or change the size of
 // a regular host file apart from the calls that map a host file into the
 // virtual machine or remove such a mapping. The first group takes the lock
-// for reading, and the second group for writing.
+// for reading, and the second group for writing. No known problem makes
+// this necessary; it keeps the kernel of the host away from a change of a
+// file mapping during I/O on that file.
 static pthread_rwlock_t hostfile_mu = PTHREAD_RWLOCK_INITIALIZER;
 
 static struct hostmap* hostmap_new(int host, uint64_t off, uint64_t len, bool writable, uint64_t* delta, int* err) {
@@ -2063,11 +2065,11 @@ static _Thread_local uint8_t* bounce;
 // Reads or writes the n areas vec of the program, each an address and a
 // length, on a regular host file. off < 0: at the file position.
 //
-// The data goes through a buffer of this process. The memory of the
-// program is not the buffer of the system call of the host, because the
-// virtual machine can have a mapping of the same file, and the kernel of
-// the host must not get a page fault on memory of the virtual machine while
-// it has pages of that file.
+// The data goes through a buffer of this process, and not directly to the
+// memory of the program. That memory can be a mapping of the same file.
+// XNU does not return from a write to a file if a page of the source is a
+// shared mapping of a page that the write changes, and the process then
+// cannot end.
 static int64_t regular_io(int host, uint64_t (*vec)[2], size_t n, int64_t off, bool wr) {
   if (!bounce && !(bounce = malloc(BOUNCE_SIZE))) return -L_ENOMEM;
   int64_t total = 0;

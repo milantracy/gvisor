@@ -117,13 +117,26 @@ What is weaker or not known for `el1`:
     control of an attacker.
 -   The system call filter of the Sentry (seccomp) has no function. The
     limit is the set of calls that `gvisor_el1_host` does.
--   One time in the tests, `gvisor_el1_host` stopped in the macOS kernel
-    during a write to a file that the VM also had as mapped memory. The
-    process could not be stopped, also not with `SIGKILL`. A later change
-    keeps such writes away from the memory of the VM, and the problem did
-    not occur again in 15 runs of the same test. The cause in the macOS
-    kernel is not confirmed. Thus an application can possibly cause a
-    process that stays until the Mac starts again.
+
+## A macOS problem with file writes
+
+macOS 26.6.2 has this problem: a process writes to a file, and the source
+of the write is a shared mapping of the same file. If one 16 KiB page is in
+the source and also in the range that the write changes, the write does not
+return. The process cannot end, also not with `SIGKILL`, until the Mac
+starts again. It uses no memory and no CPU then. The process needs no
+special rights. A small program shows it (`tools/hvf-probe/filewrite-hang.c`
+on the `macos-port/probe` branch).
+
+An application in a container could cause this in the Sentry (`hvf`) and
+in `gvisor_el1_host` (`el1`): it wrote to a file from a mapping of the same
+file. Now the two programs do all host file reads and writes through a
+buffer of their own, so the memory of a file mapping is never the buffer of
+a host read or write. `test/syscalls/macos/selfwrite.py` is the test.
+
+The gofer reads and writes the files of the container with the memory of
+its channel to the Sentry as the buffer. That memory is not a mapping of
+those files.
 
 ## Possible improvements
 
