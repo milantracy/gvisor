@@ -27,9 +27,10 @@ runs as it does with the KVM platform:
     (`pkg/sentry/platform/hvf`).
 -   The Sentry is the Linux build of the gVisor Sentry, not a macOS
     program.
--   `gvisor_hvf_host` (`runsc/hvfhost`) is a macOS program. It makes the
-    virtual machine, loads the Sentry, and does the Linux system calls of
-    the Sentry on macOS.
+-   `gvisor_hvf_host` (`runsc/hvfhost`) is a macOS program, in Go. It makes
+    the virtual machine, loads the Sentry, and does the Linux system calls
+    of the Sentry on macOS. `pkg/hvf` has its calls of
+    Hypervisor.framework.
 -   The gofer serves the root filesystem and the bind mounts of the container
     to the Sentry, over lisafs.
 -   `runsc-netgofer` is the network proxy for `--network=sandbox`.
@@ -199,7 +200,7 @@ and `$TMPDIR/runsc` if not.
     stay with the sandbox for the next use. Activity Monitor can show
     more memory for the sandbox process than it has: macOS counts a page
     two times when the virtual machine and `gvisor_hvf_host` used it.
--   `gvisor_hvf_host` is new C code that has had no review.
+-   `gvisor_hvf_host` is new code that has had no review.
 
 ## Not supported on macOS yet
 

@@ -12,9 +12,10 @@ gVisor on Linux. Read it before you use the branch.
 -   The layers after the first two layers are weaker than on Linux. On
     Linux, an attacker who controls the Sentry must also defeat seccomp,
     namespaces and an unprivileged user. On macOS, the attacker must defeat
-    a new C program (`gvisor_hvf_host`) or Hypervisor.framework, and then
+    a new Go program (`gvisor_hvf_host`) or Hypervisor.framework, and then
     one Seatbelt profile. That program runs as your user.
--   Nobody has reviewed this code for security. Nobody has fuzzed it.
+-   Nobody has reviewed this code for security. It has had only a first
+    fuzz test.
 
 ## Words in this document
 
@@ -43,12 +44,12 @@ table compares each layer on Linux and on macOS.
 |---|---|---|---|
 | 1. Application to host kernel | The application cannot make system calls to the host kernel. The platform (systrap or KVM) sends each system call to the Sentry. | The application runs at EL0 and the Sentry at EL1 of the same Hypervisor.framework VM. A system call of the application goes to the Sentry and does not leave the VM. The page tables of the VM keep the memory of the Sentry from the application, as with KVM on Linux. | **Same as KVM** |
 | 2. The Sentry | The Sentry is written in Go, a memory-safe language. It does not give the application access to the host kernel. | The same Sentry: the Linux build, with a platform of about 1300 lines for the VM. | **Same** |
-| 3. Sentry to host kernel | seccomp lets the Sentry use only about 70 system calls, many with limits on their arguments. Most of the host kernel is not available to the Sentry. | The Sentry is in the VM. It cannot make XNU system calls. It asks the host program for each Linux system call, and the host program does about 100 of them. The system call filter of the Sentry (seccomp) has no function. The host program is new C code, and C is not a memory-safe language. An attacker who controls the Sentry must find a bug in the host program or in Hypervisor.framework. | **Different, and not reviewed** |
+| 3. Sentry to host kernel | seccomp lets the Sentry use only about 70 system calls, many with limits on their arguments. Most of the host kernel is not available to the Sentry. | The Sentry is in the VM. It cannot make XNU system calls. It asks the host program for each Linux system call, and the host program does about 100 of them. The system call filter of the Sentry (seccomp) has no function. The host program is new Go code. Go checks the bounds of its accesses to the memory of the VM, but the program also gives addresses in that memory to XNU with package `unsafe`, and Go does not check that code. An attacker who controls the Sentry must find a bug in the host program or in Hypervisor.framework. | **Different, and not reviewed** |
 | 4. User and namespaces | The Sentry runs as an unprivileged user, in empty namespaces, with no capabilities, and with an empty root directory. | The host program runs as your user. There are no namespaces. Only Seatbelt stops it. Seatbelt stops operations, not system calls: the host program can still make every XNU system call and every Mach call. | **Weaker** |
 | 5. Files | A separate gofer process gives access to files. It has its own seccomp filter. It sees only the files of the container. | A separate gofer process gives access to files. Its Seatbelt profile lets it use only the directories of the container, and a private temporary directory. It runs as your user. | **Almost the same** |
 | 6. Network | The network stack is in the Sentry. The host side is in its own network namespace. | The network stack is in the Sentry. The Sentry has no network access. The network proxy makes the connections. Its Seatbelt profile lets it make only outgoing connections. It cannot connect to the addresses of the Mac (`localhost` and the addresses of the network interfaces). | **Almost the same** |
 | 7. Resource limits | cgroups limit memory, CPU and the number of processes. | There are no limits. A container can use all of the memory and CPU of the Mac. | **Weaker** |
-| 8. Review and tests | Many years of security review, fuzzing and tests. | New code. No security review. No fuzzing. Only 60 of the gVisor system call test binaries run on macOS (see [Compatibility](COMPATIBILITY-MACOS.md#system-call-tests)). | **Weaker** |
+| 8. Review and tests | Many years of security review, fuzzing and tests. | New code. No security review. Only a first fuzz test of the host program. Only 60 of the gVisor system call test binaries run on macOS (see [Compatibility](COMPATIBILITY-MACOS.md#system-call-tests)). | **Weaker** |
 
 ## What an attacker must do
 
@@ -140,15 +141,16 @@ those files.
 
 These items can make the macOS layers stronger. They are not done.
 
-1.  **Make the host program safe.** Write it in a memory-safe language,
-    and review it. A first fuzz test is there (`runsc/hvfhost/hvffuzz`): a
-    program in the place of the Sentry makes system calls with bad
-    arguments. It found two errors, now fixed: an index before the start
-    of the table of file descriptors, and an allocation with no limit and
-    no check. After that, 500 runs found no error. The test makes its
-    arguments at random, so it does not go deep, and it does not find
-    races. Two threads of the Sentry can still use the table of file
-    descriptors at the same time with no lock in some calls.
+1.  **Make the host program safe.** It is a Go program, as the Sentry
+    is, so an index outside a table or outside the memory of the virtual
+    machine stops the program. The files with a name that ends in
+    `_unsafe.go` do not have this protection: they call XNU and
+    Hypervisor.framework, and they make the addresses that XNU reads and
+    writes for the Sentry. Review the program, these files first. A first
+    fuzz test is there (`runsc/hvfhost/hvffuzz`): a program in the place
+    of the Sentry makes system calls with bad arguments. 400 runs with
+    the race detector of Go found no error. The test makes its arguments
+    at random, so it does not go deep.
     Limit its XNU system calls: the Seatbelt profiles of Apple use the
     operations `syscall-unix`, `syscall-mach` and `syscall-mig` to allow
     only some system calls. If a profile from `sandbox_init` can use these

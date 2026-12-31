@@ -16,15 +16,16 @@
 
 Usage: run.py HOST HVFFUZZ WORKDIR FIRST_SEED COUNT [JOBS]
 
-HOST is a build of gvisor_hvf_host, best //runsc/hvfhost:gvisor_hvf_host_ubsan.
+HOST is a build of gvisor_hvf_host, best with the race detector of Go.
 Each run is in a Seatbelt profile that lets the host program write only in
 WORKDIR, use no network, send no signal to other processes and start no
-program. Guard Malloc finds heap errors.
+program.
 
-A run is an error of the host program if a signal stopped it, or if a
-sanitizer or the stack protector wrote a report. An exit of the host
-program with a status is not an error: hvffuzz can stop itself, for example
-when it removes its own memory.
+A run is an error of the host program if a signal stopped it, if the Go
+runtime of the host program stopped it (a panic or a fatal error), or if
+the race detector wrote a report. Another exit of the host program with a
+status is not an error: hvffuzz can stop itself, for example when it
+removes its own memory.
 """
 
 import collections
@@ -50,16 +51,16 @@ PROFILE = """(version 1)
 (deny process-fork)
 """ % (os.path.realpath(WORK), os.path.realpath(HOST))
 
-# The reports of the sanitizer, of Guard Malloc and of the stack protector.
-REPORT = re.compile(rb"hvfhost\.c:\d+:\d+: runtime error:|UndefinedBehaviorSanitizer|"
-                    rb"GuardMalloc[^\n]*(?:error|corrupt)|stack_chk|stack buffer overflow|"
-                    rb"malloc: \*\*\*|Assertion failed")
+# A panic or a fatal error of the Go runtime of the host program: the stack
+# has a function of its packages. hvffuzz is a Go program also, but its
+# package is main. The last pattern is a report of the race detector.
+REPORT = re.compile(rb"gvisor\.dev/gvisor/(?:runsc/hvfhost|pkg/hvf|pkg/seatbelt)\.|WARNING: DATA RACE")
 # The part of the output of a run that is kept.
 KEEP = 1 << 20
 
 
 def one(seed):
-    env = dict(os.environ, DYLD_INSERT_LIBRARIES="/usr/lib/libgmalloc.dylib", MALLOC_FILL_SPACE="1")
+    env = dict(os.environ, GORACE="halt_on_error=1")
     cmd = ["/usr/bin/sandbox-exec", "-p", PROFILE, HOST, FUZZ, str(seed), str(MILLISECONDS), "4"]
     # The output is a pipe: hvffuzz writes much to it, and can also change
     # the size of a file.
