@@ -68,3 +68,19 @@ $(OUT)/el1go-signals: el1go/signals/main.go | $(OUT)
 
 run-el1go-signals: $(OUT)/el1go $(OUT)/el1go-signals
 	./$(OUT)/el1go $(OUT)/el1go-signals
+
+# Probe 13. The Go test programs of el1go also run on el1linux.
+run-el1linux: $(OUT)/el1linux $(OUT)/el1go-guest $(OUT)/el1go-signals
+	./$(OUT)/el1linux $(OUT)/el1go-guest
+	./$(OUT)/el1linux $(OUT)/el1go-signals
+
+# The Sentry for linux/arm64 with the skeleton platform "el1". GVISOR_GO is
+# a checkout of the "go" branch of gVisor, at the commit that the patch
+# names.
+GVISOR_GO ?= ../../../gvisor-gobranch
+$(OUT)/el1linux-sentry: el1linux/sentry-el1.patch | $(OUT)
+	cd $(GVISOR_GO) && (git apply --check $(CURDIR)/el1linux/sentry-el1.patch 2>/dev/null && git apply $(CURDIR)/el1linux/sentry-el1.patch || true)
+	cd $(GVISOR_GO) && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o $(CURDIR)/$@ ./runsc/cmd/sentry
+
+run-el1linux-sentry: $(OUT)/el1linux $(OUT)/el1linux-sentry
+	python3 -I el1linux/boot.py $(CURDIR)/$(OUT)/el1linux $(CURDIR)/$(OUT)/el1linux-sentry $(CURDIR)/$(OUT)/el1linux-boot

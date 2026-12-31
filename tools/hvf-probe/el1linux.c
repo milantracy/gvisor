@@ -25,7 +25,7 @@
 // is a host thread with its own vCPU.
 //
 // Environment:
-//   EL1_TRACE=1  print each system call.
+//   EL1_TRACE=FILE  write each system call to FILE.
 //
 // Usage: el1linux ELF [ARG...]
 
@@ -63,7 +63,7 @@
 #define HVC_FLUSHED 0x1f0
 
 static uint8_t* ram;
-static bool trace;
+static FILE* trace;
 
 // Linux arm64 system call numbers.
 enum {
@@ -1152,11 +1152,39 @@ static int64_t do_rw(uint64_t nr, uint64_t a[6]) {
   }
 }
 
+// Files of Linux that the host does not have. The program gets a memory
+// file with the content.
+static const struct {
+  const char* path;
+  const char* content;
+} linux_files[] = {
+    {"/proc/sys/vm/mmap_min_addr", "65536\n"},
+};
+
+// Returns true if the host must not see the path.
+static bool linux_only(const char* path) {
+  return strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0 || strcmp(path, "/proc") == 0 ||
+         strcmp(path, "/sys") == 0;
+}
+
 static int64_t do_open(uint64_t a[6]) {
   char path[PATH_LEN];
   if (!str_in(a[1], path, sizeof(path))) return -L_EFAULT;
+  if (trace) fprintf(trace, "    open %s\n", path);
+  for (size_t i = 0; i < sizeof(linux_files) / sizeof(linux_files[0]); i++) {
+    if (strcmp(path, linux_files[i].path) != 0) continue;
+    struct memfile* f = calloc(1, sizeof(*f));
+    size_t n = strlen(linux_files[i].content);
+    pthread_mutex_lock(&mm_mu);
+    for (size_t o = 0; o < n; o += PAGE) {
+      memcpy(ram + memfile_page(f, o / PAGE, true), linux_files[i].content + o, n - o < PAGE ? n - o : PAGE);
+    }
+    pthread_mutex_unlock(&mm_mu);
+    f->size = n;
+    return fd_new(FD_MEMFD, -1, f, 0);
+  }
   // The host is not Linux: it has no /proc and no /sys.
-  if (strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0) return -L_ENOENT;
+  if (linux_only(path)) return -L_ENOENT;
   int dirfd = (int)a[0] == -100 ? AT_FDCWD : fd_host((int)a[0]);
   int host = openat(dirfd, path, open_flags(a[2]), (mode_t)a[3]);
   if (host < 0) return lerr(errno);
@@ -1190,7 +1218,8 @@ static int64_t do_stat(uint64_t nr, uint64_t a[6]) {
       uint64_t b[6] = {a[0], a[2]};
       return do_stat(L_fstat, b);
     }
-    if (strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0) return -L_ENOENT;
+    if (trace) fprintf(trace, "    stat %s\n", path);
+    if (linux_only(path)) return -L_ENOENT;
     int dirfd = (int)a[0] == -100 ? AT_FDCWD : fd_host((int)a[0]);
     if (fstatat(dirfd, path, &st, (a[3] & l_at_symlink_nofollow) ? AT_SYMLINK_NOFOLLOW : 0) != 0) return lerr(errno);
   }
@@ -1250,12 +1279,14 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
     case L_faccessat2: {
       char path[PATH_LEN];
       if (!str_in(a[1], path, sizeof(path))) return -L_EFAULT;
-      if (strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0) return -L_ENOENT;
+      if (trace) fprintf(trace, "    access %s\n", path);
+      if (linux_only(path)) return -L_ENOENT;
       return faccessat((int)a[0] == -100 ? AT_FDCWD : fd_host((int)a[0]), path, (int)a[2], 0) ? lerr(errno) : 0;
     }
     case L_readlinkat: {
       char path[PATH_LEN];
       if (!str_in(a[1], path, sizeof(path))) return -L_EFAULT;
+      if (trace) fprintf(trace, "    readlink %s\n", path);
       if (strcmp(path, "/proc/self/exe") == 0) {
         const char exe[] = "/runsc";
         size_t n = sizeof(exe) - 1 < a[3] ? sizeof(exe) - 1 : a[3];
@@ -1616,7 +1647,7 @@ static void* thread_main(void* arg) {
     for (int i = 0; i < 6; i++) a[i] = reg(vcpu, (hv_reg_t)(HV_REG_X0 + i));
     if (nr < MAX_SYSNO) atomic_fetch_add(&sys_count[nr], 1);
     if (nr == L_exit) {
-      if (trace) fprintf(stderr, "[%llu] exit\n", (unsigned long long)t->tid);
+      if (trace) fprintf(trace, "[%llu] exit\n", (unsigned long long)t->tid);
       pthread_mutex_lock(&threads_mu);
       if (t->tid < MAX_THREADS) threads[t->tid] = NULL;
       pthread_mutex_unlock(&threads_mu);
@@ -1629,7 +1660,7 @@ static void* thread_main(void* arg) {
     }
     int64_t ret = do_syscall(t, nr, a);
     if (trace) {
-      fprintf(stderr, "[%llu] syscall %llu(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx) = %lld\n",
+      fprintf(trace, "[%llu] syscall %llu(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx) = %lld\n",
               (unsigned long long)t->tid, (unsigned long long)nr, (unsigned long long)a[0],
               (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3],
               (unsigned long long)a[4], (unsigned long long)a[5], (long long)ret);
@@ -1680,7 +1711,7 @@ static uint64_t load_elf(const char* path) {
     map_region(start, end, 3, NULL, 0);
     if (!copy_out(p->vaddr, f + p->offset, p->filesz)) die("cannot load a segment");
     do_mprotect(NULL, start, end - start, prot);
-    if (trace) fprintf(stderr, "# segment %#llx-%#llx, access %d\n", (unsigned long long)start, (unsigned long long)end, prot);
+    if (trace) fprintf(trace, "# segment %#llx-%#llx, access %d\n", (unsigned long long)start, (unsigned long long)end, prot);
   }
   uint64_t entry = h->entry;
   munmap(f, (size_t)st.st_size);
@@ -1696,7 +1727,15 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: %s ELF [ARG...]\n", argv[0]);
     return 2;
   }
-  trace = getenv("EL1_TRACE") != NULL;
+  if (getenv("EL1_TRACE")) {
+    trace = fopen(getenv("EL1_TRACE"), "w");
+    if (trace) setvbuf(trace, NULL, _IOLBF, 0);
+  }
+  // The program gets the files that this process got from its parent, with
+  // the same numbers.
+  for (int fd = 3; fd < 64; fd++) {
+    if (fcntl(fd, F_GETFD) != -1) fds[fd] = (struct gfd){.kind = FD_HOST, .host = fd};
+  }
   signal(SIGUSR1, nop_handler);
   signal(SIGPIPE, SIG_IGN);
   CHECK(hv_vm_create(NULL));

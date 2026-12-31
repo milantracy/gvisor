@@ -1,0 +1,184 @@
+# Applies to the "go" branch of gVisor at commit b7ef2534a0ae.
+
+diff --git a/pkg/sentry/platform/el1/el1.go b/pkg/sentry/platform/el1/el1.go
+new file mode 100644
+index 0000000000..0367e12242
+--- /dev/null
++++ b/pkg/sentry/platform/el1/el1.go
+@@ -0,0 +1,152 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//go:build linux && arm64
++
++// Package el1 is the skeleton of a platform for a Sentry that runs at EL1
++// of a virtual machine. The application runs at EL0 of the same virtual
++// machine.
++//
++// The skeleton lets the Sentry start. It cannot run an application: Switch
++// and MapFile are not implemented.
++package el1
++
++import (
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	pkgcontext "gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/seccomp"
++	"gvisor.dev/gvisor/pkg/sentry/arch"
++	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/platform"
++	"gvisor.dev/gvisor/pkg/sentry/platform/interrupt"
++)
++
++// EL1 implements platform.Platform.
++type EL1 struct {
++	platform.MMapMinAddr
++	platform.NoCPUPreemptionDetection
++	platform.NoCPUNumbers
++	platform.UseHostGlobalMemoryBarrier
++
++	cores int
++}
++
++// SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
++func (*EL1) SupportsAddressSpaceIO() bool { return false }
++
++// MapUnit implements platform.Platform.MapUnit.
++func (*EL1) MapUnit() uint64 { return 0 }
++
++// MaxUserAddress implements platform.Platform.MaxUserAddress.
++func (*EL1) MaxUserAddress() hostarch.Addr { return 1 << 47 }
++
++// NewAddressSpace implements platform.Platform.NewAddressSpace.
++func (*EL1) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
++	return &addressSpace{}, nil
++}
++
++// NewContext implements platform.Platform.NewContext.
++func (*EL1) NewContext(pkgcontext.Context) platform.Context { return &context{} }
++
++// SeccompInfo implements platform.Platform.SeccompInfo.
++func (*EL1) SeccompInfo() platform.SeccompInfo {
++	return platform.StaticSeccompInfo{PlatformName: "el1", Filters: seccomp.NewSyscallRules()}
++}
++
++// ConcurrencyCount implements platform.Platform.ConcurrencyCount.
++func (p *EL1) ConcurrencyCount() int { return p.cores }
++
++type addressSpace struct {
++	platform.NoAddressSpaceIO
++}
++
++// MapFile implements platform.AddressSpace.MapFile.
++func (*addressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType, bool) error {
++	panic("el1: MapFile is not implemented")
++}
++
++// Unmap implements platform.AddressSpace.Unmap.
++func (*addressSpace) Unmap(hostarch.Addr, uint64) {}
++
++// Release implements platform.AddressSpace.Release.
++func (*addressSpace) Release() {}
++
++// PreFork implements platform.AddressSpace.PreFork.
++func (*addressSpace) PreFork() {}
++
++// PostFork implements platform.AddressSpace.PostFork.
++func (*addressSpace) PostFork() {}
++
++// PrepareForPtrace implements platform.AddressSpace.PrepareForPtrace.
++func (*addressSpace) PrepareForPtrace(pkgcontext.Context, platform.MemoryManager) error { return nil }
++
++// UserModifiedGS implements platform.AddressSpace.UserModifiedGS.
++func (*addressSpace) UserModifiedGS(pkgcontext.Context, platform.MemoryManager) error { return nil }
++
++type context struct {
++	platform.NoCPUNumbers
++	interrupt interrupt.Forwarder
++}
++
++// Switch implements platform.Context.Switch.
++func (*context) Switch(pkgcontext.Context, platform.MemoryManager, *arch.Context64, int32) (*linux.SignalInfo, hostarch.AccessType, error) {
++	panic("el1: Switch is not implemented")
++}
++
++// PullFullState implements platform.Context.PullFullState.
++func (*context) PullFullState(platform.AddressSpace, *arch.Context64) error { return nil }
++
++// FullStateChanged implements platform.Context.FullStateChanged.
++func (*context) FullStateChanged() {}
++
++// Interrupt implements platform.Context.Interrupt.
++func (c *context) Interrupt() { c.interrupt.NotifyInterrupt() }
++
++// Preempt implements platform.Context.Preempt.
++func (*context) Preempt() {}
++
++// Release implements platform.Context.Release.
++func (*context) Release() {}
++
++// PrepareSleep implements platform.Context.PrepareSleep.
++func (*context) PrepareSleep() {}
++
++// PrepareUninterruptibleSleep implements platform.Context.PrepareUninterruptibleSleep.
++func (*context) PrepareUninterruptibleSleep() {}
++
++// PrepareStop implements platform.Context.PrepareStop.
++func (*context) PrepareStop() {}
++
++// PrepareExecve implements platform.Context.PrepareExecve.
++func (*context) PrepareExecve() {}
++
++// PrepareExit implements platform.Context.PrepareExit.
++func (*context) PrepareExit() {}
++
++type constructor struct{}
++
++// New implements platform.Constructor.New.
++func (constructor) New(opts platform.Options) (platform.Platform, error) {
++	return &EL1{cores: opts.ApplicationCores}, nil
++}
++
++// PrecompiledSeccompInfo implements platform.Constructor.PrecompiledSeccompInfo.
++func (constructor) PrecompiledSeccompInfo() []platform.SeccompInfo {
++	return []platform.SeccompInfo{(*EL1)(nil).SeccompInfo()}
++}
++
++func init() {
++	platform.Register("el1", constructor{})
++}
+diff --git a/pkg/sentry/platform/platformdesc/platformdesc.go b/pkg/sentry/platform/platformdesc/platformdesc.go
+index 48f4725d44..3af8c4b801 100644
+--- a/pkg/sentry/platform/platformdesc/platformdesc.go
++++ b/pkg/sentry/platform/platformdesc/platformdesc.go
+@@ -56,6 +56,7 @@ type Desc struct {
+ // descs contains the descriptions of all available platforms. It must list
+ // the same platforms that pkg/sentry/platform/platforms registers.
+ var descs = map[string]Desc{
++	"el1": {},
+ 	"kvm": {
+ 		Device: "/dev/kvm",
+ 		Requirements: Requirements{
+diff --git a/pkg/sentry/platform/platforms/platforms.go b/pkg/sentry/platform/platforms/platforms.go
+index 5e3f161552..59ae4cb2a7 100644
+--- a/pkg/sentry/platform/platforms/platforms.go
++++ b/pkg/sentry/platform/platforms/platforms.go
+@@ -20,6 +20,7 @@ package platforms
+ 
+ import (
+ 	// Import platforms that runsc might use.
++	_ "gvisor.dev/gvisor/pkg/sentry/platform/el1"
+ 	_ "gvisor.dev/gvisor/pkg/sentry/platform/kvm"
+ 	_ "gvisor.dev/gvisor/pkg/sentry/platform/ptrace"
+ 	_ "gvisor.dev/gvisor/pkg/sentry/platform/systrap"
