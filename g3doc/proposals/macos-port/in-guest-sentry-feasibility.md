@@ -468,8 +468,8 @@ What the test does not show:
 ## The platform `el1`: an application under the Sentry
 
 `el1linux/sentry-el1.patch` now has a platform, not a skeleton:
-`pkg/sentry/platform/el1`, about 800 lines of Go and 40 lines of assembly,
-with tests. It implements `platform.Platform` for a Sentry at EL1.
+`pkg/sentry/platform/el1`, about 1000 lines of Go and 60 lines of
+assembly, and 480 lines of tests. It implements `platform.Platform` for a Sentry at EL1.
 
 How it works:
 
