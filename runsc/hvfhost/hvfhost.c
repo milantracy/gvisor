@@ -26,6 +26,7 @@
 //
 // Environment:
 //   HVF_TRACE=FILE  write each system call to FILE.
+//   HVF_STATS=1     write the counters of this program at the end.
 //
 // Usage: gvisor_hvf_host ELF [ARG...]
 
@@ -251,7 +252,7 @@ static FILE* trace;
 enum {
   L_getcwd = 17, L_eventfd2 = 19, L_epoll_create1 = 20, L_epoll_ctl = 21,
   L_epoll_pwait = 22, L_dup = 23, L_dup3 = 24, L_fcntl = 25, L_ioctl = 29,
-  L_ftruncate = 46, L_fallocate = 47, L_faccessat = 48, L_chdir = 49,
+  L_ftruncate = 46, L_fallocate = 47, L_fsync = 82, L_fdatasync = 83, L_faccessat = 48, L_chdir = 49,
   L_openat = 56, L_close = 57, L_pipe2 = 59, L_getdents64 = 61, L_lseek = 62,
   L_read = 63, L_write = 64, L_readv = 65, L_writev = 66, L_pread64 = 67,
   L_pwrite64 = 68, L_ppoll = 73, L_readlinkat = 78, L_newfstatat = 79,
@@ -1561,6 +1562,16 @@ static int64_t do_msg(bool send, int fd, uint64_t msgp, uint64_t l_flags) {
     uint8_t buf[CMSG_SPACE(MAX_PASS_FDS * sizeof(int))];
   } ctl;
   struct msghdr h = {.msg_iov = iov, .msg_iovlen = cnt};
+  // macOS fails with EMSGSIZE if a message has no iovec. A message that
+  // has only a control message gets one iovec: with no bytes to send, or
+  // with space for one byte to receive, because recvmsg with no space
+  // returns at once and does not wait for a datagram.
+  char no_data;
+  bool no_iov = cnt == 0;
+  if (no_iov) {
+    iov[0] = (struct iovec){.iov_base = &no_data, .iov_len = send ? 0 : 1};
+    h.msg_iovlen = 1;
+  }
   if (send) {
     if (m.control && m.controllen >= sizeof(struct l_cmsghdr)) {
       struct l_cmsghdr c;
@@ -1589,6 +1600,7 @@ static int64_t do_msg(bool send, int fd, uint64_t msgp, uint64_t l_flags) {
   }
   ssize_t r = recvmsg(host, &h, msg_flags_in(l_flags));
   if (r < 0) return lerr(errno);
+  if (no_iov) r = 0;
   uint64_t outlen = 0;
   m.flags = ((h.msg_flags & MSG_TRUNC) ? L_MSG_TRUNC : 0) | ((h.msg_flags & MSG_CTRUNC) ? L_MSG_CTRUNC : 0) |
             ((h.msg_flags & MSG_EOR) ? L_MSG_EOR : 0);
@@ -1602,7 +1614,9 @@ static int64_t do_msg(bool send, int fd, uint64_t msgp, uint64_t l_flags) {
       gfds[i] = fd_new(FD_HOST, hfds[i], NULL, 0);
     }
     struct l_cmsghdr lc = {.len = sizeof(lc) + n * 4, .level = L_SOL_SOCKET, .type = SCM_RIGHTS};
-    if (outlen + ((lc.len + 7) & ~7ULL) > m.controllen) {
+    // As on Linux, the last control message fits without the padding
+    // after it.
+    if (outlen + lc.len > m.controllen) {
       m.flags |= L_MSG_CTRUNC;
       for (size_t i = 0; i < n; i++) {
         close(hfds[i]);
@@ -1615,7 +1629,7 @@ static int64_t do_msg(bool send, int fd, uint64_t msgp, uint64_t l_flags) {
     }
     outlen += (lc.len + 7) & ~7ULL;
   }
-  m.controllen = outlen;
+  if (outlen < m.controllen) m.controllen = outlen;
   m.namelen = 0;
   if (!copy_out(msgp, &m, sizeof(m))) return -L_EFAULT;
   return r;
@@ -2030,7 +2044,11 @@ static void deliver_pending(struct gthread* t) {
   }
 }
 
+// print_stats writes the counters of this program. It does so only with
+// HVF_TRACE or HVF_STATS, because the standard error of this program is the
+// standard error of the sandbox.
 static void print_stats(void) {
+  if (!trace && !getenv("HVF_STATS")) return;
   fprintf(stderr, "\n# host: %llu exits, %llu threads, %llu MiB of guest RAM in use, %d areas\n",
           (unsigned long long)exits_total, (unsigned long long)threads_made,
           (unsigned long long)(pool_used * PAGE >> 20), nvma);
@@ -2690,6 +2708,13 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
     case L_memfd_create: {
       struct memfile* f = calloc(1, sizeof(*f));
       return fd_new(FD_MEMFD, -1, f, 0);
+    }
+    case L_fsync:
+    case L_fdatasync: {
+      if (fd_memfile((int)a[0])) return 0;
+      int host = fd_host((int)a[0]);
+      if (host < 0) return -L_EBADF;
+      return fsync(host) ? lerr(errno) : 0;
     }
     case L_ftruncate: {
       struct memfile* f = fd_memfile((int)a[0]);
