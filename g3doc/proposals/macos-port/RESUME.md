@@ -198,9 +198,15 @@ space and 4 KiB pages. The upstream linux/arm64 Sentry (`go` branch at
 `b7ef2534a0ae`, checkout in `/Users/jing/workspace/gvisor-gobranch`, with
 the skeleton platform of `el1linux/sentry-el1.patch`) starts on it, makes
 its kernel and control server, and waits for the start command: 38
-different system calls, 34 MiB. Next: a real platform for the guest (step
-5 of "Next steps" in `in-guest-sentry-feasibility.md`), then sockets for
-the control server (step 6).
+different system calls, 34 MiB. The patch now has a real platform,
+`pkg/sentry/platform/el1` (`make run-el1-platform`): `Switch` enters the
+application at EL0 with `ERET`, with no exit of the VM. Its tests pass
+(registers, faults, isolation, address spaces, `MapFile` of a
+`pgalloc.MemoryFile`, interrupts, garbage collection, 8 threads), and one
+system call of the application costs about 150 ns (930 ns in the `hvf`
+platform). No container has run yet. Next: sockets for the control server
+and the start command (step 6 of "Next steps" in
+`in-guest-sentry-feasibility.md`), then the gofer (step 7).
 
 Next steps:
 

@@ -465,6 +465,83 @@ What the test does not show:
     gofer and the `flipcall` channels of `lisafs` need it. A page of the
     host can be in the guest only at a 16 KiB border.
 
+## The platform `el1`: an application under the Sentry
+
+`el1linux/sentry-el1.patch` now has a platform, not a skeleton:
+`pkg/sentry/platform/el1`, about 800 lines of Go and 40 lines of assembly,
+with tests. It implements `platform.Platform` for a Sentry at EL1.
+
+How it works:
+
+-   **Switch.** Code of the platform in the upper half of the address space
+    loads the registers and the floating-point state of the application,
+    changes `TTBR0_EL1` to the application page tables, and enters EL0 with
+    `ERET`. An exception from EL0 goes to the vectors of the platform. They
+    save the state, change `TTBR0_EL1` back, and return to `Switch`. The VM
+    does not exit.
+-   **Vectors.** The platform sets `VBAR_EL1` to its own table. The entries
+    for exceptions from EL1 have the code of the host layer (`HVC`, then
+    `ERET`), so a system call of the Sentry still goes to the host.
+-   **Address spaces.** `MapFile` gets the Sentry address of the pages from
+    `MapInternal`, asks the host layer for their guest-physical addresses,
+    and writes the application page tables with `pkg/ring0/pagetables`.
+    Each address space has an ASID. `Unmap` and a changed mapping flush the
+    ASID on all vCPUs from the Sentry (`TLBI ASIDE1IS`).
+-   **Interrupt.** `Interrupt` sets a flag in the state of the context and
+    sends a signal to the thread. If the thread is in the application, the
+    host layer makes a virtual IRQ pending, and the IRQ vector returns to
+    `Switch`. The enter code reads the flag after it writes the thread ID,
+    so an interrupt that comes before the `ERET` is not lost.
+-   **Go runtime.** `Switch` tells the runtime that the goroutine is in a
+    system call (as the KVM platform does), so a garbage collection does
+    not wait for an application.
+
+The host layer got three calls for the platform, and no more:
+`el1_map_upper` (a second mapping of Sentry pages in the upper half, for
+EL1 only), `el1_translate` (guest-physical addresses of Sentry pages) and
+`el1_alloc_contig` (memory with adjacent guest-physical pages, for page
+tables). The page table entries of the Sentry are now not global, because
+the application has other page tables with another ASID.
+
+Results (`make run-el1-platform`). The tests ran 20 times each with 1, 2
+and 4 CPUs, and all passed:
+
+| Test | What it shows |
+| --- | --- |
+| `TestRegisters` | 1000 system calls: X0 to X30, SP, PSTATE, TPIDR_EL0, FPSR, FPCR and Q0 to Q31 go to the application and come back with no change |
+| `TestApplicationState` | the Sentry sees changes of general, floating-point and TLS registers |
+| `TestFaults` | a fault has the correct address, access type and code; a load works after the Sentry maps the page; a store to a read-only page faults; a fault comes after `Unmap`; the application cannot read a Go variable of the Sentry, the state of its context, or the vectors |
+| `TestAddressSpaces` | three address spaces with different pages at one address |
+| `TestMemoryFile` | 300 pages of a `pgalloc.MemoryFile` mapped with `MapFile`: the application writes them, the Sentry reads them |
+| `TestInterrupt`, `TestInterruptRace` | `Interrupt` stops an application in a loop with no system call; 200,000 calls with interrupts at all points |
+| `TestGarbageCollection` | 20 garbage collections while an application is in a loop |
+| `TestConcurrent` | 8 applications on parallel threads, 50,000 system calls each |
+
+| Benchmark | Result |
+| --- | --- |
+| `BenchmarkSyscall` (one round trip through `Switch`) | 145 to 153 ns |
+| `BenchmarkSyscallParallel`, 4 CPUs | 39 to 45 ns for each call in total, thus about 160 to 180 ns on each thread |
+| For comparison: the same benchmark of the `hvf` platform (design A) | 930 to 950 ns |
+| For comparison: part 2 of probe 12 (general registers only, no Go runtime call) | 65 ns |
+
+The 80 ns above part 2 are the floating-point state (32 vector registers
+in each direction), the two calls into the Go runtime, and the copies of
+the registers. The cost is not divided by measurement.
+
+Limits of the platform:
+
+-   It has run with its tests only. The Sentry starts with it, but no
+    container has run, because the control server and the gofer are not
+    there (steps 6 and 7).
+-   A signal for a thread that is in the short code between `Switch` and
+    the application waits for the next exit of that thread.
+-   There are 254 ASIDs. More address spaces share one ASID and flush at
+    each `Switch`.
+-   An application instruction that reads an ID register gets `SIGILL`.
+-   The guest-physical address of a page must not change while an
+    application has it. This is true for a memory file of the host layer.
+    It is not examined for other files.
+
 ## What is not tested
 
 -   The Go runtime at EL1 in design B (darwin build). For design C, probe
@@ -486,13 +563,8 @@ with a result that can be checked:
 4.  **Done: start the Linux Sentry on the host layer** (probe 13). With a
     skeleton platform it starts and waits for the start command. It makes
     38 different system calls.
-5.  **A platform for the guest.** `Switch` enters the application with
-    `ERET` and handles its exceptions (part 2 of probe 12, with the
-    floating-point state). `MapFile` writes application page tables with
-    the guest-physical address of pages of the memory file, so the host
-    layer must tell the Sentry these addresses. `Interrupt` must stop a
-    vCPU that is in the application. The vectors for EL0 belong to the
-    Sentry, and the vectors for EL1 belong to the host layer.
+5.  **Done: a platform for the guest** (`el1`, see above). One system
+    call of the application costs about 150 ns.
 6.  **Sockets and the control server**: `accept4`, `recvmsg` and `sendmsg`
     with file descriptors, and an `epoll` that waits for host files. Then
     the start command from `runsc` on macOS.
