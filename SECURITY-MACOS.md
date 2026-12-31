@@ -99,8 +99,8 @@ All of the processes run as your user. None of them needs root.
     It needs this entitlement to make VMs. A host program that an attacker
     controls can also make VMs. This does not give access to more of the
     host.
--   The VM has 16 GiB of memory, and does not give memory back to macOS
-    before the sandbox stops.
+-   The VM has 16 GiB of memory. There is no lower limit for one
+    sandbox.
 -   macOS can ask for permission (TCC) when the gofer opens files in
     `~/Desktop`, `~/Documents` or `~/Downloads`. If you do not give
     permission, the container cannot use these files.

@@ -250,10 +250,15 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// The host layer allows fstat of the files that the gofer gives to the
 	// Sentry from these directories.
 	cmd.Env = append(cmd.Env, "HVF_GOFER_DIRS="+strings.Join(goferDirs(args.Spec), "\n"))
-	if trace := os.Getenv("HVF_TRACE"); trace != "" && conf.Debug {
-		// The host layer writes the system calls of the Sentry to this
-		// file.
-		cmd.Env = append(cmd.Env, "HVF_TRACE="+trace)
+	if conf.Debug {
+		// The debug options of the host layer: a file for the system
+		// calls of the Sentry, counters, and the options for the memory
+		// that the host layer gives back to the host.
+		for _, name := range []string{"HVF_TRACE", "HVF_STATS", "HVF_KEEP_RAM", "HVF_RAM_DEBUG"} {
+			if v := os.Getenv(name); v != "" {
+				cmd.Env = append(cmd.Env, name+"="+v)
+			}
+		}
 	}
 
 	// Go only reads the first GODEBUG variable in the environment.

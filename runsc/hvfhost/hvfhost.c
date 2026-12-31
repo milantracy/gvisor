@@ -27,6 +27,8 @@
 // Environment:
 //   HVF_TRACE=FILE  write each system call to FILE.
 //   HVF_STATS=1     write the counters of this program at the end.
+//   HVF_KEEP_RAM=1  do not give memory of the guest RAM back to the host.
+//   HVF_RAM_DEBUG=1 stop at an access to memory that went back to the host.
 //
 // Usage: gvisor_hvf_host ELF [ARG...]
 
@@ -356,6 +358,7 @@ struct gthread {
   uint64_t alt_sp, alt_size;
   uint32_t alt_flags;
   bool irq;  // A virtual IRQ is pending for the next run.
+  int ram_faults;  // Stage-2 faults in the RAM with no cause found, in a row.
   // The kqueue that the thread waits on in epoll_pwait, plus 1. 0: none.
   _Atomic int wait_kq;
 };
@@ -396,12 +399,146 @@ static uint32_t* pool_free;
 static size_t pool_nfree, pool_cap;
 static uint64_t pool_used;
 
+// ---- Return of guest RAM to the host.
+//
+// A page of the host (16 KiB) has 4 pages of the guest. When none of the 4
+// has content that the guest needs, the host page goes out of the
+// guest-physical address space and the host can take its memory
+// (MADV_FREE_REUSABLE). Hypervisor.framework keeps the memory of a page
+// that is in the guest-physical address space, and of a page that this
+// process replaces with a new mapping, so these two steps are necessary.
+//
+// The next access of the guest to the host page is a stage-2 fault, which
+// puts the host page back. Before this process or the guest uses a host
+// page that the host can take, the page becomes memory of this process
+// again (MADV_FREE_REUSE) with zero content. Each access of this process to
+// the RAM gets its address from ram_at for that reason.
+
+#define HPAGE 0x4000ULL
+#define PG_FREE 1   // The page is in pool_free.
+#define PG_PUNCH 2  // The page is in the range of the fallocate call in progress.
+static uint8_t page_flags[RAM_SIZE / PAGE];  // Guarded by mm_mu.
+#define HP_OUT 1       // The host page is not in the guest-physical address space.
+#define HP_REUSABLE 2  // The host can take the memory of the host page.
+static _Atomic uint8_t hpage_state[RAM_SIZE / HPAGE];  // Writes are guarded by ram_mu.
+static pthread_mutex_t ram_mu = PTHREAD_MUTEX_INITIALIZER;
+// Set if no memory goes back to the host.
+static bool release_off;
+// Set if a host page that the host can take has no access in this process,
+// to find an access that does not use ram_at.
+static bool release_debug;
+static _Atomic uint64_t hpages_released, hpages_restored;
+
+// Returns true if each guest page of host page h has one of the flags.
+static bool hpage_all(uint64_t h, uint8_t flags) {
+  const uint8_t* f = &page_flags[h / PAGE];
+  return (f[0] & flags) && (f[1] & flags) && (f[2] & flags) && (f[3] & flags);
+}
+
+// Makes the host pages in [start, end) memory of this process again, with
+// zero content. The caller has ram_mu.
+static void ram_reuse_locked(uint64_t start, uint64_t end) {
+  for (uint64_t h = start; h < end;) {
+    if (!(hpage_state[h / HPAGE] & HP_REUSABLE)) {
+      h += HPAGE;
+      continue;
+    }
+    uint64_t e = h;
+    while (e < end && (hpage_state[e / HPAGE] & HP_REUSABLE)) {
+      hpage_state[e / HPAGE] &= (uint8_t)~HP_REUSABLE;
+      e += HPAGE;
+    }
+    if (release_debug && mprotect(ram + h, e - h, PROT_READ | PROT_WRITE) != 0) die("mprotect of the RAM");
+    if (madvise(ram + h, e - h, MADV_FREE_REUSE) != 0) die("cannot use a part of the RAM again");
+    memset(ram + h, 0, e - h);
+    h = e;
+  }
+}
+
+// Returns the host address of the guest-physical address ipa in the RAM,
+// for an access of this process.
+static uint8_t* ram_at(uint64_t ipa) {
+  uint64_t h = ipa & ~(HPAGE - 1);
+  if (atomic_load_explicit(&hpage_state[h / HPAGE], memory_order_relaxed) & HP_REUSABLE) {
+    pthread_mutex_lock(&ram_mu);
+    ram_reuse_locked(h, h + HPAGE);
+    pthread_mutex_unlock(&ram_mu);
+  }
+  return ram + ipa;
+}
+
+// Gives the host pages in [start, end) back to the host. No guest page in
+// the range has content that the guest needs. Returns false if that is not
+// possible: the pages stay, with zero content.
+static bool ram_release(uint64_t start, uint64_t end) {
+  if (release_off) return false;
+  pthread_mutex_lock(&ram_mu);
+  for (uint64_t h = start; h < end;) {
+    if (hpage_state[h / HPAGE] & HP_OUT) {
+      h += HPAGE;
+      continue;
+    }
+    uint64_t e = h;
+    while (e < end && !(hpage_state[e / HPAGE] & HP_OUT)) e += HPAGE;
+    if (hv_vm_unmap(h, e - h) != HV_SUCCESS) {
+      // Some pages of the range can be out. All can have zero content.
+      release_off = true;
+      ram_reuse_locked(start, end);
+      memset(ram + start, 0, end - start);
+      pthread_mutex_unlock(&ram_mu);
+      return false;
+    }
+    for (uint64_t o = h; o < e; o += HPAGE) hpage_state[o / HPAGE] |= HP_OUT;
+    atomic_fetch_add(&hpages_released, (e - h) / HPAGE);
+    h = e;
+  }
+  for (uint64_t h = start; h < end;) {
+    if (hpage_state[h / HPAGE] & HP_REUSABLE) {
+      h += HPAGE;
+      continue;
+    }
+    uint64_t e = h;
+    while (e < end && !(hpage_state[e / HPAGE] & HP_REUSABLE)) {
+      hpage_state[e / HPAGE] |= HP_REUSABLE;
+      e += HPAGE;
+    }
+    if (madvise(ram + h, e - h, MADV_FREE_REUSABLE) != 0) die("cannot give a part of the RAM to the host");
+    if (release_debug && mprotect(ram + h, e - h, PROT_NONE) != 0) die("mprotect of the RAM");
+    h = e;
+  }
+  pthread_mutex_unlock(&ram_mu);
+  return true;
+}
+
+// Puts the host page of ipa, and the host pages after it that are out, back
+// in the guest-physical address space. Returns false if the host page was
+// not out.
+static bool ram_restore(uint64_t ipa) {
+  uint64_t h = ipa & ~(HPAGE - 1);
+  pthread_mutex_lock(&ram_mu);
+  if (!(hpage_state[h / HPAGE] & HP_OUT)) {
+    pthread_mutex_unlock(&ram_mu);
+    return false;
+  }
+  uint64_t e = h;
+  while (e < RAM_SIZE && e - h < (2 << 20) && (hpage_state[e / HPAGE] & HP_OUT)) {
+    hpage_state[e / HPAGE] &= (uint8_t)~HP_OUT;
+    e += HPAGE;
+  }
+  ram_reuse_locked(h, e);
+  CHECK(hv_vm_map(ram + h, h, e - h, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+  atomic_fetch_add(&hpages_restored, (e - h) / HPAGE);
+  pthread_mutex_unlock(&ram_mu);
+  return true;
+}
+
 // Returns the IPA of a zero page.
 static uint64_t page_alloc(void) {
   pool_used++;
   if (pool_nfree > 0) {
     uint64_t ipa = (uint64_t)pool_free[--pool_nfree] * PAGE;
-    memset(ram + ipa, 0, PAGE);
+    page_flags[ipa / PAGE] &= (uint8_t)~PG_FREE;
+    memset(ram_at(ipa), 0, PAGE);
     return ipa;
   }
   if (pool_next >= RAM_SIZE) die("out of guest RAM");
@@ -417,6 +554,9 @@ static void page_free(uint64_t ipa) {
   }
   pool_free[pool_nfree++] = (uint32_t)(ipa / PAGE);
   pool_used--;
+  page_flags[ipa / PAGE] |= PG_FREE;
+  uint64_t h = ipa & ~(HPAGE - 1);
+  if (hpage_all(h, PG_FREE)) ram_release(h, h + HPAGE);
 }
 
 // ---- Host files in the guest-physical address space.
@@ -795,7 +935,11 @@ static uint8_t* uptr(uint64_t va, bool write) {
     uint64_t* pte = va < TASK_SIZE ? pte_get(va, false) : NULL;
     if (pte) {
       uint64_t e = *pte;
-      if ((e & 1) && !(write && (e & PTE_RO))) return ram + (e & PTE_ADDR) + (va & (PAGE - 1));
+      if ((e & 1) && !(write && (e & PTE_RO))) {
+        // The page can be in the window, which is after the RAM.
+        uint64_t ipa = e & PTE_ADDR;
+        return (ipa < RAM_SIZE ? ram_at(ipa) : ram + ipa) + (va & (PAGE - 1));
+      }
     }
     if (handle_fault(va, write, false, NULL) != 0) return NULL;
   }
@@ -980,7 +1124,7 @@ static int64_t do_mmap(struct gthread* t, uint64_t addr, uint64_t len, int prot,
       pthread_mutex_lock(&mm_mu);
       uint64_t* pte = pte_get(addr + o, true);
       if (*pte == 0) *pte = page_alloc() | pte_attrs(prot);
-      p = ram + (*pte & PTE_ADDR);
+      p = ram_at(*pte & PTE_ADDR);
       pthread_mutex_unlock(&mm_mu);
       (void)stale;
       if (pread(host, p, PAGE, (off_t)(off + o)) <= 0) break;
@@ -1269,7 +1413,7 @@ static int64_t memfile_io(struct memfile* f, uint64_t va, uint64_t n, uint64_t o
       if (!done) return -L_EFBIG;
       break;
     }
-    uint8_t* p = ram + page + ((off + done) & (PAGE - 1));
+    uint8_t* p = ram_at(page) + ((off + done) & (PAGE - 1));
     bool ok = write ? copy_in(va + done, p, chunk) : copy_out(va + done, p, chunk);
     if (!ok) return done ? (int64_t)done : -L_EFAULT;
     done += chunk;
@@ -2071,6 +2215,9 @@ static void print_stats(void) {
           (unsigned long long)(pool_used * PAGE >> 20), nvma);
   fprintf(stderr, "# memory: %llu pages given on the first access, %llu TLB flushes\n",
           (unsigned long long)demand_faults, (unsigned long long)flushes);
+  fprintf(stderr, "# RAM: %llu MiB given back to the host%s, %llu MiB taken again\n",
+          (unsigned long long)(hpages_released * HPAGE >> 20), release_off ? " (now off)" : "",
+          (unsigned long long)(hpages_restored * HPAGE >> 20));
   fprintf(stderr, "# signals: %llu sent, %llu handlers started; %llu faults given to a handler; %llu IRQs\n",
           (unsigned long long)signals_sent, (unsigned long long)signals_delivered,
           (unsigned long long)faults_delivered, (unsigned long long)irqs_injected);
@@ -2275,7 +2422,7 @@ static int64_t do_open(uint64_t a[6]) {
     size_t n = linux_files[i].len;
     pthread_mutex_lock(&mm_mu);
     for (size_t o = 0; o < n; o += PAGE) {
-      memcpy(ram + memfile_page(f, o / PAGE, true), linux_files[i].content + o, n - o < PAGE ? n - o : PAGE);
+      memcpy(ram_at(memfile_page(f, o / PAGE, true)), linux_files[i].content + o, n - o < PAGE ? n - o : PAGE);
     }
     pthread_mutex_unlock(&mm_mu);
     f->size = n;
@@ -2773,11 +2920,38 @@ static int64_t do_syscall(struct gthread* t, uint64_t nr, uint64_t a[6]) {
         return 0;
       }
       if (a[1] & punch_hole) {
-        // The pages stay in the file, with zero content.
+        // The pages stay in the file, with zero content. If the range is
+        // large, a host page whose guest pages are all in the range, or
+        // free, goes back to the host. The Sentry uses the pages of a
+        // small range again soon, and the cost to take a host page back
+        // is more than the cost to make its content zero.
+        const uint64_t release_min = 1 << 20;
+        bool release = !release_off && a[3] >= release_min;
+        if (a[2] + a[3] < a[2]) return -L_EINVAL;
         pthread_mutex_lock(&mm_mu);
-        for (uint64_t o = round_up(a[2]); o + PAGE <= a[2] + a[3]; o += PAGE) {
-          uint64_t page = memfile_page(f, o / PAGE, false);
-          if (page) memset(ram + page, 0, PAGE);
+        uint64_t first = round_up(a[2]) / PAGE, last = (a[2] + a[3]) / PAGE;
+        if (last > f->npages) last = f->npages;
+        for (uint64_t n = first; n < last; n++) {
+          if (f->pages[n]) page_flags[f->pages[n]] |= PG_PUNCH;
+        }
+        uint64_t run = 0, run_end = 0;
+        for (uint64_t n = first; n < last; n++) {
+          uint64_t page = (uint64_t)f->pages[n] * PAGE;
+          if (!page) continue;
+          uint64_t h = page & ~(HPAGE - 1);
+          if (!release || !hpage_all(h, PG_PUNCH | PG_FREE)) {
+            memset(ram_at(page), 0, PAGE);
+          } else if (h == run_end) {
+            run_end += HPAGE;
+          } else if (h < run || h >= run_end) {
+            if (run_end > run) ram_release(run, run_end);
+            run = h;
+            run_end = h + HPAGE;
+          }
+        }
+        if (run_end > run) ram_release(run, run_end);
+        for (uint64_t n = first; n < last; n++) {
+          if (f->pages[n]) page_flags[f->pages[n]] &= (uint8_t)~PG_PUNCH;
         }
         pthread_mutex_unlock(&mm_mu);
       } else if (a[2] + a[3] > f->size) {
@@ -3042,6 +3216,17 @@ static void* thread_main(void* arg) {
     uint64_t esr = ex->exception.syndrome;
     uint64_t esr1 = sysreg(vcpu, HV_SYS_REG_ESR_EL1);
     uint64_t ec = ESR_EC(esr1);
+    // A stage-2 fault in the RAM: the host page went back to the host.
+    if (ex->reason == HV_EXIT_REASON_EXCEPTION && (ESR_EC(esr) == 0x24 || ESR_EC(esr) == 0x20) &&
+        ex->exception.physical_address < RAM_SIZE) {
+      // A second thread can have the same fault at the same time. The
+      // counter stops a loop if the fault has another cause.
+      if (ram_restore(ex->exception.physical_address)) {
+        t->ram_faults = 0;
+        continue;
+      }
+      if (++t->ram_faults < 64) continue;
+    }
     // A stage-2 fault in the window: the program used a page of a mapping
     // of a host file that the file does not have, because the page is
     // after the end of the file. Linux gives SIGBUS.
@@ -3235,6 +3420,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   CHECK(hv_vm_map(ram, 0, RAM_SIZE, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+  if ((uint64_t)getpagesize() != HPAGE || getenv("HVF_KEEP_RAM")) release_off = true;
+  release_debug = getenv("HVF_RAM_DEBUG") != NULL;
 
   // The upper half: the vectors and the stub code, for EL1.
   uint64_t l1 = page_alloc(), l2 = page_alloc(), l3 = page_alloc();

@@ -273,6 +273,11 @@ rates in [Results](#results). A system call of the application does not
 leave the virtual machine. A system call of the Sentry to the host stops
 the virtual machine.
 
+Memory, measured on 2026-12-31 with a Python program that takes 4 GiB and
+then frees it: the sandbox process had 4229 MiB, and 159 MiB after the
+free. macOS showed 4 GiB more memory as reusable. The first access to
+3 GiB of new memory takes about 1 s.
+
 With the default listen backlog of 5, the result of the Python HTTP server
 test changes by whole seconds from run to run, because connection attempts
 are dropped and sent again. Use a backlog of 128 to compare.

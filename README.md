@@ -194,8 +194,11 @@ and `$TMPDIR/runsc` if not.
 ## Known limits
 
 -   The virtual machine has 16 GiB of memory for the Sentry and the
-    application, and does not give memory back to macOS before the sandbox
-    stops.
+    application. Memory that the application frees goes back to macOS
+    when the Sentry frees it in ranges of 1 MiB or more. Smaller ranges
+    stay with the sandbox for the next use. Activity Monitor can show
+    more memory for the sandbox process than it has: macOS counts a page
+    two times when the virtual machine and `gvisor_hvf_host` used it.
 -   `gvisor_hvf_host` is new C code that has had no review.
 
 ## Not supported on macOS yet
