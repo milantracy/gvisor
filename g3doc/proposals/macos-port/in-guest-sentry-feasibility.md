@@ -307,8 +307,47 @@ Not in this probe, and necessary for a Sentry:
     descriptors, `epoll`, and `mmap` of files into guest memory.
 -   **More threads than vCPUs.** The VM has 64 vCPUs. The probe gives each
     thread one.
--   **An application at EL0 under this program.** The stage-1 map has one
-    address space.
+-   **An application at EL0 under this program.** See part 2 below.
+
+## Probe 12, part 2: an application at EL0 under a Go program at EL1
+
+`el1go/kernel` is a second guest program for the same host probe. It is a
+`linux/arm64` Go program with 30 lines of Go assembly. At EL1 it does the
+work that `ring0` and `pagetables` do in the KVM platform:
+
+-   It makes its own page tables and vectors, and sets `TCR_EL1`,
+    `TTBR0_EL1`, `TTBR1_EL1` and `VBAR_EL1`.
+-   It makes page tables for an application: one code page and one data
+    page, with EL0 access, and a different ASID.
+-   It enters the application with `ERET`. A system call of the
+    application comes to the vector at EL1. The vector saves X0 to X30,
+    SP, PC, PSTATE, ESR and FAR, goes back to the page tables of the Go
+    program, and returns to the Go function that entered the application.
+
+The upper half of the address space (TTBR1) has all of the RAM for EL1
+only. The vectors, the enter routine and the saved state are used at these
+addresses, because they must be valid with both sets of page tables. A
+system call of the Go program itself (`SVC` at EL1) still goes to the host.
+
+Results, three runs:
+
+| Test | Result |
+| --- | --- |
+| 1000 system calls of the application | all handled in Go at EL1; the host got no exit for them |
+| One application system call, round trip | 65 to 66 ns (5,000,000 calls in 0.33 s) |
+| The application reads memory of the Go program | data abort at EL0 (exception class 0x24), handled in Go |
+| The application reads an upper-half address | data abort at EL0, handled in Go |
+
+For comparison, the same round trip costs 930 to 950 ns in the current
+design (design A), and a system call of a native macOS process costs about
+13 ns for `getpid`. The floor from probe 11 is 22 ns; the difference is
+the save and load of all general registers, two changes of `TTBR0_EL1`
+with `ISB`, and the Go code between them.
+
+Not in this test: floating-point state (the Go program and the
+application share the FP registers), interrupts while the application
+runs (the stop of a vCPU from another thread), more than one vCPU in the
+application, and TLB work when application page tables change.
 
 ## What is not tested
 
@@ -325,11 +364,8 @@ The goal is a Sentry inside the VM (decision of 2026-12-30). Steps, each
 with a result that can be checked:
 
 1.  **Done: the Go runtime at EL1** (probe 12).
-2.  **An application at EL0 under a Go program at EL1.** The EL1 program
-    makes page tables for an EL0 program, enters it with `ERET`, and
-    handles its system calls with no exit. This is the `ring0` and
-    `pagetables` code of the KVM platform with no bluepill. Measure the
-    cost of an application system call (the floor is 22 ns).
+2.  **Done: an application at EL0 under a Go program at EL1** (probe 12,
+    part 2). An application system call costs 65 ns with no exit.
 3.  **Signals and faults at EL1**, so that the Go runtime can stop
     goroutines and `safecopy` works.
 4.  **Count what the Linux Sentry needs from the host.** Start

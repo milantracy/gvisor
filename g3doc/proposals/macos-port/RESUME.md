@@ -185,9 +185,14 @@ entry); that is done, see below. Decision of 2026-12-30: the goal is a
 Sentry inside the VM, as on KVM. Design C is the way. Probe 12 (`el1go`,
 probe branch `e5adc6939`) runs a static `linux/arm64` Go program at guest
 EL1 with the host as the system call layer: correct results, CPU speed as
-on the host, 0.79 µs for a host service call, 26 system calls. Next: an
-application at EL0 under a Go program at EL1 (step 2 of "Next steps" in
-`in-guest-sentry-feasibility.md`).
+on the host, 0.79 µs for a host service call, 26 system calls. Part 2
+(`el1go/kernel`, `make run-el1go-kernel`): a Go program at EL1 makes page
+tables for an application, runs it at EL0, and handles its system calls
+with no exit: 65 ns for a round trip (930 ns in the current design), and
+the application cannot read the memory of the Go program. Next: signals
+and faults at EL1 (step 3 of "Next steps" in
+`in-guest-sentry-feasibility.md`), then `runsc boot` of a `linux/arm64`
+build on the host layer (step 4).
 
 Next steps:
 
