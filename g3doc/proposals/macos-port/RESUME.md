@@ -247,7 +247,7 @@ An application could cause it in the `hvf` Sentry too. Fixed in the two
 or `U` from these tests stay in `ps` until the Mac starts again; they use
 no memory.
 
-`macos-port/hvf` (2026-12-31, `db869e1f86`): the port is one commit on a
+`macos-port/hvf` (2026-12-31, tests below on `db869e1f86`): the port is one commit on a
 `master` that is 1003 commits newer, and the Sentry in the VM is the only
 design. Upstream changes that the port took in: the page size of arm64 is
 a variable at run time (the `pagesize_16k` build setting is gone),
@@ -292,7 +292,7 @@ is not known.
 
 On this Mac, the tools for these tests are scratch files of the session
 (`img.sh`, `pgtar.sh`, `lc.sh`, `bind.sh`, `multi.sh`, `soak.sh`,
-`ptyrun.py` in `/Users/jing/.claude/jobs/129181d6/tmp`; the install of the
+`mem3.sh`, `fz/cycle.sh`, `ptyrun.py` in `/Users/jing/.claude/jobs/129181d6/tmp`; the install of the
 build is `rt3/` there); they are not in a branch. The image root
 directories are in `/Users/jing/.claude/jobs/a7157799/tmp/img`, and the
 system call test root for the new base in
@@ -304,17 +304,51 @@ the bazel cache volume of the `gvisor-prototype` worktree was removed.
 Six processes in the state `E` or `U` from the tests of 2026-12-30 stay
 until the Mac starts again.
 
+Later on 2026-12-31 (`macos-port/hvf` at `5b32f65a0c`):
+
+-   Fuzz test of the host program (`runsc/hvfhost/hvffuzz`, `run.py`): a
+    Linux program in the place of the Sentry makes system calls with bad
+    arguments, in a host build with the undefined behavior sanitizer
+    (`//runsc/hvfhost:gvisor_hvf_host_ubsan`) and Guard Malloc. It found
+    two errors, fixed: `fcntl(F_DUPFD)` with a negative minimum used an
+    index before the table of file descriptors, and a memory file took a
+    page index with no limit. About 900 more runs found no error. The
+    address sanitizer of Apple clang 17 does not start on macOS 26.6 (it
+    stops in its own start code, also for a program that only prints).
+    The test is random and not deep, and finds no races. Read by eye and
+    not fixed: `dup3` and other calls use the table of file descriptors
+    with no lock; a host file descriptor can be closed while a second
+    thread uses it.
+-   The first access to a large area of new memory was very slow (3 GiB:
+    5 minutes), because the platform gave no map unit and each fault
+    mapped the whole area again. Fixed with a map unit of 2 MiB (1 s).
+-   The host program gives memory back to macOS (step 4 of the earlier
+    list). Facts that the work found: Hypervisor.framework keeps the
+    memory of a page that is in the guest-physical address space, also
+    after `madvise`; it also keeps it if the process puts a new mapping
+    (`mmap(MAP_FIXED)`) in its place, and then the footprint of the
+    process goes down but the memory is not free. `hv_vm_unmap` of a part
+    of the one large RAM mapping works, and `MADV_FREE_REUSABLE` after it
+    frees the memory: `sysctl vm.page_reusable_count` shows it, `vm_stat`
+    does not. The footprint of the process counts a page two times when
+    the guest and the host program used it. The Sentry frees some pages
+    of a memory file in place while an application still maps them
+    (`mm.Decommit` for a part of a huge page), so a freed page must keep
+    its guest-physical address. Ranges under 1 MiB do not go back
+    (pgbench was 6% slower with them).
+
 Next steps (all on `macos-port/hvf`):
 
-1.  Make the host program safe: fuzz its system call layer with bad
-    arguments from the Sentry first; then decide about a rewrite in Go.
-    Limit its XNU system calls if a Seatbelt profile can do that.
-2.  Give memory of the VM back to macOS (the VM has 16 GiB and gives
-    nothing back before the sandbox stops).
-3.  `epoll` for file types that `kqueue` does not take.
-4.  Run more of the system call test binaries (254 in all).
-5.  Lint, the unit tests of upstream, and a line-by-line review of the
+1.  Make the host program safe. The fuzz test is a start. Next: locks
+    for the table of file descriptors, a review, and the decision about
+    a rewrite in Go. Limit its XNU system calls if a Seatbelt profile
+    can do that.
+2.  `epoll` for file types that `kqueue` does not take.
+3.  Run more of the system call test binaries (254 in all).
+4.  Lint, the unit tests of upstream, and a line-by-line review of the
     merged `runsc` files.
+5.  Memory: give back ranges under 1 MiB after a time, and a limit for
+    the memory of one sandbox.
 6.  Split the branch into PRs for upstream review, with adversarial
     review: the per-OS splits that do not change Linux behavior first.
     Not started; the user wants PRs later.
