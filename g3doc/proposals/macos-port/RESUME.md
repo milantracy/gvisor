@@ -189,10 +189,18 @@ on the host, 0.79 µs for a host service call, 26 system calls. Part 2
 (`el1go/kernel`, `make run-el1go-kernel`): a Go program at EL1 makes page
 tables for an application, runs it at EL0, and handles its system calls
 with no exit: 65 ns for a round trip (930 ns in the current design), and
-the application cannot read the memory of the Go program. Next: signals
-and faults at EL1 (step 3 of "Next steps" in
-`in-guest-sentry-feasibility.md`), then `runsc boot` of a `linux/arm64`
-build on the host layer (step 4).
+the application cannot read the memory of the Go program. Part 3
+(`make run-el1go-signals`): Linux signals, faults and memory protection
+for the program at EL1; Go preemption and `recover` from faults work.
+Probe 13 (`el1linux.c`, `make run-el1linux`, `make run-el1linux-sentry`,
+probe branch `aa8f67525d`): a Linux process layer with a 48-bit address
+space and 4 KiB pages. The upstream linux/arm64 Sentry (`go` branch at
+`b7ef2534a0ae`, checkout in `/Users/jing/workspace/gvisor-gobranch`, with
+the skeleton platform of `el1linux/sentry-el1.patch`) starts on it, makes
+its kernel and control server, and waits for the start command: 38
+different system calls, 34 MiB. Next: a real platform for the guest (step
+5 of "Next steps" in `in-guest-sentry-feasibility.md`), then sockets for
+the control server (step 6).
 
 Next steps:
 

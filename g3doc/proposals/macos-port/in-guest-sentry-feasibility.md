@@ -349,6 +349,122 @@ application share the FP registers), interrupts while the application
 runs (the stop of a vCPU from another thread), more than one vCPU in the
 application, and TLB work when application page tables change.
 
+## Probe 12, part 3: signals and faults at EL1
+
+The host probe (`el1go`) now gives the program Linux signals and memory
+protection. `el1go/signals` is the test program.
+
+-   **Signals.** `tgkill` sets a bit for the target thread and makes its
+    vCPU exit (`hv_vcpus_exit`). The host writes the Linux signal frame
+    (`siginfo`, `ucontext`, general registers, floating-point registers) to
+    the signal stack of the thread, and sets PC to the handler.
+    `rt_sigreturn` loads the registers from the frame. `rt_sigaction`,
+    `rt_sigprocmask` and `sigaltstack` have their Linux behavior.
+-   **Faults.** An access that the page tables do not permit becomes
+    `SIGSEGV` with the fault address, and the Go runtime changes it into a
+    panic.
+-   **Memory protection.** `mmap`, `mprotect` and `munmap` set the access of
+    pages. The text of the program is read-only.
+
+Results, three runs, all tests pass:
+
+| Test | Result |
+| --- | --- |
+| 200 garbage collections while 3 goroutines are in loops with no call | 89 to 91 ms. The runtime can stop these goroutines with a signal only. |
+| Float and SHA-256 work during 300 garbage collections | about 17,000 rounds, 0 wrong: a signal handler does not change the floating-point state |
+| Load from a nil pointer | Go panic, recovered |
+| Load from a `PROT_NONE` page, store to a read-only page, store to the program text, load from an address with no memory | fault with the correct address, recovered |
+| 20,000 faults with `recover` | 2.7 µs for each |
+| Signals | about 9,650 sent, all handlers started; 20,005 faults given to a handler |
+
+Not done: a signal for a thread that is in an application at EL0 waits
+until the next exit of that thread.
+
+## Probe 13: the Linux Sentry at guest EL1
+
+`el1linux` is a new host probe. The Sentry needs more than probe 12 gave:
+its first check (`linux.TaskSize`) needs a 48-bit address space, and it
+needs 4 KiB pages, but the granule of Hypervisor.framework in stage 2 is
+16 KiB. Thus the host must make the stage-1 page tables of the program.
+`el1linux` is a small Linux process layer:
+
+-   **Address space.** A list of areas, as Linux has. `mmap` with and with
+    no `MAP_FIXED`, `munmap`, `mprotect` and `madvise(MADV_DONTNEED)` have
+    their Linux behavior. The program gets a page of the guest RAM at the
+    first access (a stage-1 fault that the host handles; the program does
+    not see it). `MADV_DONTNEED` and `munmap` give pages back to the pool.
+-   **TLB.** When the host removes or changes a valid entry, it runs four
+    instructions in the guest (`tlbi vmalle1is`, and an `HVC` to come back)
+    before the system call returns.
+-   **Access to the memory of the program.** The host reads and writes the
+    arguments of a system call through the page tables.
+-   **Memory files.** `memfd_create` makes a file whose pages are in the
+    guest RAM. A mapping of the file is a page table entry and no more, so
+    two mappings of one page are possible. The memory file of the Sentry is
+    such a file.
+-   **Files of Linux.** The host has no `/proc` and no `/sys`. The probe
+    gives `/proc/sys/vm/mmap_min_addr` and returns `ENOENT` for the others.
+-   Signals, threads, `futex`, time and a minimal `epoll` as in probe 12.
+
+The Sentry is the upstream `go` branch (commit `b7ef2534a0ae`), built with
+`GOOS=linux GOARCH=arm64`, with one addition: a skeleton platform `el1`
+(`el1linux/sentry-el1.patch`, 150 lines). No platform of the Sentry can
+operate in the guest: `systrap` and `ptrace` need subprocesses and
+`ptrace`, and `kvm` needs `/dev/kvm`. The skeleton lets the Sentry start;
+it cannot run an application.
+
+Results:
+
+-   The two Go test programs of probe 12 pass on `el1linux` with the same
+    results.
+-   `runsc --version` of the unchanged Linux binary runs.
+-   `runsc boot` with the skeleton platform reads the OCI spec, starts
+    `cpuid` and `ring0`, makes the memory files, the kernel, the loader and
+    the control server, calibrates its clocks, and stays in operation. It
+    waits for the start command.
+-   To this point the Sentry makes 38 different system calls. 37 are in the
+    probe. The one that is missing is `accept4`, for the control server.
+-   The start of the Sentry takes 34 MiB of guest RAM.
+
+The system calls to this point, with their counts: `clock_gettime` (717),
+`write` (190), `rt_sigaction` (122), `nanosleep` (69), `futex` (50), `mmap`
+(31), `fcntl` (20), `rt_sigprocmask` (14), `openat` (12), `sigaltstack`
+(10), `sched_yield` (10), `gettid` (9), `getpid` (6), `read` (5),
+`epoll_pwait` (5), `clone` (4), `prlimit64` (3), `epoll_ctl` (3), `close`
+(3), `ftruncate` (3), `sched_getaffinity` (2), `madvise` (2), `tgkill` (2),
+`getuid` (2), `eventfd2` (2), `newfstatat` (2), `pread64` (2), `getrandom`
+(2), `memfd_create` (2), and one each of `prctl`, `readlinkat`, `uname`,
+`epoll_create1`, `fstat`, `getppid`, `getgid`, `munmap`, `accept4`.
+
+The seccomp filter of the Sentry (`runsc/boot/filter/config`) permits 80
+system calls. The start uses 29 of them. The other 51 are for work after
+the start, and the probe does not have most of them:
+
+-   Sockets and the control server: `recvmsg`, `sendmsg`, `recvmmsg`,
+    `sendmmsg`, `getsockopt`, `shutdown`, `ppoll`.
+-   Files of the gofer (only with `--directfs`): `fchmodat`, `fchownat`,
+    `linkat`, `mkdirat`, `mknodat`, `renameat2`, `symlinkat`, `unlinkat`,
+    `utimensat`, `statx`, `getdents64`, the extended attribute calls,
+    `fsync`, `fdatasync`, `fstatfs`.
+-   Timers: `timer_create`, `timer_settime`, `timer_delete`, `setitimer`.
+-   Others: `fallocate`, `mprotect`, `mincore`, `mlock`, `munlock`,
+    `membarrier`, `preadv2`, `pwritev2`, `readv`, `writev`, `lseek`, `dup`,
+    `dup3`, `ioctl`, `getcpu`, `exit`, `exit_group`, `rt_sigreturn`,
+    `tgkill`, `restart_syscall`.
+
+What the test does not show:
+
+-   The Sentry did not install its seccomp filter. It does that after the
+    start command. In the guest the filter has no function: the control is
+    the set of system calls that the host layer has.
+-   `/proc/cpuinfo` and `/proc/self/auxv` are not there, so the Sentry logs
+    that it cannot read the CPU features.
+-   `clock_gettime` is a system call to the host (0.8 µs), because the
+    program has no vDSO.
+-   A shared mapping of a host file is not possible in the probe. The
+    gofer and the `flipcall` channels of `lisafs` need it. A page of the
+    host can be in the guest only at a 16 KiB border.
+
 ## What is not tested
 
 -   The Go runtime at EL1 in design B (darwin build). For design C, probe
@@ -366,14 +482,22 @@ with a result that can be checked:
 1.  **Done: the Go runtime at EL1** (probe 12).
 2.  **Done: an application at EL0 under a Go program at EL1** (probe 12,
     part 2). An application system call costs 65 ns with no exit.
-3.  **Signals and faults at EL1**, so that the Go runtime can stop
-    goroutines and `safecopy` works.
-4.  **Count what the Linux Sentry needs from the host.** Start
-    `runsc boot` of a `linux/arm64` build on the layer, log each system
-    call that is not there, and add them in the order of need. The seccomp
-    filter of the Sentry lists about 90.
-5.  **Files and sockets** for the gofer and the network proxy, then a
-    container.
+3.  **Done: signals and faults at EL1** (probe 12, part 3).
+4.  **Done: start the Linux Sentry on the host layer** (probe 13). With a
+    skeleton platform it starts and waits for the start command. It makes
+    38 different system calls.
+5.  **A platform for the guest.** `Switch` enters the application with
+    `ERET` and handles its exceptions (part 2 of probe 12, with the
+    floating-point state). `MapFile` writes application page tables with
+    the guest-physical address of pages of the memory file, so the host
+    layer must tell the Sentry these addresses. `Interrupt` must stop a
+    vCPU that is in the application. The vectors for EL0 belong to the
+    Sentry, and the vectors for EL1 belong to the host layer.
+6.  **Sockets and the control server**: `accept4`, `recvmsg` and `sendmsg`
+    with file descriptors, and an `epoll` that waits for host files. Then
+    the start command from `runsc` on macOS.
+7.  **The gofer and the network proxy**: shared memory for `flipcall`, and
+    mappings of host files.
+8.  **Move the host layer from the C probe into `runsc`** on macOS.
 
-Steps 2 and 3 are in the probe (C host, small Go guest). Step 4 is where
-the layer becomes a part of `runsc`.
+Steps 1 to 4 are in the probe (C host). Step 5 is new code in the Sentry.
