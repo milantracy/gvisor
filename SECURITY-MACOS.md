@@ -9,10 +9,11 @@ gVisor on Linux. Read it before you use the branch.
 -   The first layer of protection is the same as on Linux. The application
     cannot use the host kernel. It can only use the gVisor kernel (the
     Sentry).
--   The layers after the first layer are weaker than on Linux. On Linux, an
-    attacker who controls the Sentry must also defeat seccomp, namespaces and
-    an unprivileged user. On macOS, the attacker must defeat only one
-    Seatbelt profile, and the Sentry runs as your user.
+-   The layers after the first two layers are weaker than on Linux. On
+    Linux, an attacker who controls the Sentry must also defeat seccomp,
+    namespaces and an unprivileged user. On macOS, the attacker must defeat
+    a new C program (`gvisor_hvf_host`) or Hypervisor.framework, and then
+    one Seatbelt profile. That program runs as your user.
 -   Nobody has reviewed this code for security. Nobody has fuzzed it.
 
 ## Words in this document
@@ -29,6 +30,8 @@ gVisor on Linux. Read it before you use the branch.
 | Namespaces | A Linux feature. It gives a process its own, empty view of files, processes and network. |
 | Seatbelt | A macOS feature (`sandbox_init`). It limits the operations that a process can do, for example file access or network access. |
 | Hypervisor.framework | A macOS feature. It runs code in a virtual machine (VM). |
+| Host program | On macOS, the `gvisor_hvf_host` process. It makes the VM, and does the Linux system calls of the Sentry on macOS. |
+| EL0, EL1 | Exception levels of the processor in the VM. EL0 is for applications. EL1 is for a kernel. |
 | Escape | An attack that gets more access to the host than gVisor gives. |
 
 ## The layers of protection
@@ -38,10 +41,10 @@ table compares each layer on Linux and on macOS.
 
 | Layer | Linux | macOS | Result |
 |---|---|---|---|
-| 1. Application to host kernel | The application cannot make system calls to the host kernel. The platform (systrap or KVM) sends each system call to the Sentry. | The application runs in a Hypervisor.framework VM. Each system call stops the VM and goes to the Sentry. The memory of the Sentry is not in the VM. | **Same** |
-| 2. The Sentry | The Sentry is written in Go, a memory-safe language. It does not give the application access to the host kernel. | The same Sentry code. | **Same** |
-| 3. Sentry to host kernel | seccomp lets the Sentry use only about 70 system calls, many with limits on their arguments. Most of the host kernel is not available to the Sentry. | Seatbelt stops operations, not system calls. The Sentry can still make every XNU system call and every Mach call. Seatbelt stops many of these calls after the host kernel starts to process them. | **Weaker** |
-| 4. Sentry user and namespaces | The Sentry runs as an unprivileged user, in empty namespaces, with no capabilities, and with an empty root directory. | The Sentry runs as your user. There are no namespaces. Only Seatbelt stops it. | **Weaker** |
+| 1. Application to host kernel | The application cannot make system calls to the host kernel. The platform (systrap or KVM) sends each system call to the Sentry. | The application runs at EL0 and the Sentry at EL1 of the same Hypervisor.framework VM. A system call of the application goes to the Sentry and does not leave the VM. The page tables of the VM keep the memory of the Sentry from the application, as with KVM on Linux. | **Same as KVM** |
+| 2. The Sentry | The Sentry is written in Go, a memory-safe language. It does not give the application access to the host kernel. | The same Sentry: the Linux build, with a platform of about 1300 lines for the VM. | **Same** |
+| 3. Sentry to host kernel | seccomp lets the Sentry use only about 70 system calls, many with limits on their arguments. Most of the host kernel is not available to the Sentry. | The Sentry is in the VM. It cannot make XNU system calls. It asks the host program for each Linux system call, and the host program does about 100 of them. The system call filter of the Sentry (seccomp) has no function. The host program is new C code, and C is not a memory-safe language. An attacker who controls the Sentry must find a bug in the host program or in Hypervisor.framework. | **Different, and not reviewed** |
+| 4. User and namespaces | The Sentry runs as an unprivileged user, in empty namespaces, with no capabilities, and with an empty root directory. | The host program runs as your user. There are no namespaces. Only Seatbelt stops it. Seatbelt stops operations, not system calls: the host program can still make every XNU system call and every Mach call. | **Weaker** |
 | 5. Files | A separate gofer process gives access to files. It has its own seccomp filter. It sees only the files of the container. | A separate gofer process gives access to files. Its Seatbelt profile lets it use only the directories of the container, and a private temporary directory. It runs as your user. | **Almost the same** |
 | 6. Network | The network stack is in the Sentry. The host side is in its own network namespace. | The network stack is in the Sentry. The Sentry has no network access. The network proxy makes the connections. Its Seatbelt profile lets it make only outgoing connections. It cannot connect to the addresses of the Mac (`localhost` and the addresses of the network interfaces). | **Almost the same** |
 | 7. Resource limits | cgroups limit memory, CPU and the number of processes. | There are no limits. A container can use all of the memory and CPU of the Mac. | **Weaker** |
@@ -58,10 +61,14 @@ On Linux:
 On macOS:
 
 1.  Find a bug in the Sentry, and use it to control the Sentry. This is as
-    difficult as on Linux.
-2.  Find a bug in XNU or in Seatbelt. All of XNU is available to the
-    Sentry, not only a few system calls.
-3.  After step 2, the attacker has the access of your user account: your
+    difficult as on Linux. The attacker then controls the kernel of the VM,
+    and nothing of the host.
+2.  Find a bug in the host program or in Hypervisor.framework, and use it
+    to control the host program. The host program reads its input (system
+    call arguments, memory addresses) from the Sentry.
+3.  Find a bug in XNU or in Seatbelt. All of XNU is available to the host
+    program, not only a few system calls.
+4.  After step 3, the attacker has the access of your user account: your
     files, your keys and your network.
 
 ## Processes and their limits on macOS
@@ -70,7 +77,7 @@ All of the processes run as your user. None of them needs root.
 
 | Process | Seatbelt profile |
 |---|---|
-| Sentry (`gvisor-bin/gvisor_sentry`) | Denies all operations by default. Allows only reading the metadata (for example the size) of the files that it has open and of the directories that the gofer serves. It cannot open files by path, and it has no network access. |
+| Host program (`gvisor-bin/gvisor_hvf_host`), with the Sentry (`gvisor-bin/gvisor_sentry`) in its VM | Denies all operations by default. Allows only reading the metadata (for example the size) of the files that it has open and of the directories that the gofer serves. It cannot open files by path, and it has no network access. The host program applies the profile to itself when the Sentry installs its system call filter. |
 | Gofer (`runsc gofer`) | Denies all operations by default. Allows reading the directories of the container, and writing the read-write mounts. Allows a private temporary directory. |
 | Network proxy (`gvisor-bin/runsc-netgofer`) | Denies all operations by default. Allows only outgoing IP connections, but not to the addresses of the Mac. |
 | `runsc` | Not confined. It runs only the commands that you give it. It does not run the application. |
@@ -88,9 +95,12 @@ All of the processes run as your user. None of them needs root.
 
 ## Other differences
 
--   The Sentry binary has the `com.apple.security.hypervisor` entitlement.
-    It needs this entitlement to make VMs. A Sentry that an attacker controls
-    can also make VMs. This does not give access to more of the host.
+-   The host program has the `com.apple.security.hypervisor` entitlement.
+    It needs this entitlement to make VMs. A host program that an attacker
+    controls can also make VMs. This does not give access to more of the
+    host.
+-   The VM has 16 GiB of memory, and does not give memory back to macOS
+    before the sandbox stops.
 -   macOS can ask for permission (TCC) when the gofer opens files in
     `~/Desktop`, `~/Documents` or `~/Downloads`. If you do not give
     permission, the container cannot use these files.
@@ -98,25 +108,13 @@ All of the processes run as your user. None of them needs root.
     access are not available on macOS. They are not part of the security
     model.
 
-## The `el1` platform
+## An earlier design
 
-With `--platform=el1`, the Sentry runs inside the VM (see the
-[README](README.md#the-sentry-inside-the-virtual-machine)). The layers
-change as follows. All other layers are the same as for `hvf`.
-
-| Layer | `hvf` | `el1` |
-|---|---|---|
-| 1. Application to host kernel | Each system call stops the VM and goes to the Sentry, a macOS process. | The application runs at EL0 and the Sentry at EL1 of the same VM. The page tables of the VM keep the memory of the Sentry from the application, as with KVM on Linux. |
-| 3. Sentry to host kernel | The Sentry is a macOS process. It can make every XNU system call. Seatbelt stops operations. | The Sentry is in the VM. It cannot make XNU system calls. It asks the host program `gvisor_el1_host` for each Linux system call, and that program does about 100 of them. An attacker who controls the Sentry must find a bug in that program or in Hypervisor.framework. Then the attacker controls a macOS process that has the same Seatbelt profile as the `hvf` Sentry. |
-
-What is weaker or not known for `el1`:
-
--   `gvisor_el1_host` is new C code. C is not a memory-safe language.
-    Nobody has reviewed or fuzzed it. It reads its input (system call
-    arguments, memory addresses) from a Sentry that can be under the
-    control of an attacker.
--   The system call filter of the Sentry (seccomp) has no function. The
-    limit is the set of calls that `gvisor_el1_host` does.
+The branch `macos-port/hvf-legacy` has an earlier design: the Sentry was a
+macOS process, and only the application ran in the VM. In that design a
+Sentry that an attacker controls is at once a macOS process with all of XNU
+available, and only Seatbelt stops it. In the design of this branch, the
+attacker must first get out of the VM.
 
 ## A macOS problem with file writes
 
@@ -128,11 +126,11 @@ starts again. It uses no memory and no CPU then. The process needs no
 special rights. A small program shows it (`tools/hvf-probe/filewrite-hang.c`
 on the `macos-port/probe` branch).
 
-An application in a container could cause this in the Sentry (`hvf`) and
-in `gvisor_el1_host` (`el1`): it wrote to a file from a mapping of the same
-file. Now the two programs do all host file reads and writes through a
-buffer of their own, so the memory of a file mapping is never the buffer of
-a host read or write. `test/syscalls/macos/selfwrite.py` is the test.
+An application in a container could cause this in the host program: it
+wrote to a file from a mapping of the same file. Now the host program does
+all reads and writes of regular host files through a buffer of its own, so
+the memory of a file mapping is never the buffer of a host read or write.
+`test/syscalls/macos/selfwrite.py` is the test.
 
 The gofer reads and writes the files of the container with the memory of
 its channel to the Sentry as the buffer. That memory is not a mapping of
@@ -142,21 +140,21 @@ those files.
 
 These items can make the macOS layers stronger. They are not done.
 
-1.  **Limit the system calls of the Sentry.** The Seatbelt profiles of
-    Apple use the operations `syscall-unix`, `syscall-mach` and
-    `syscall-mig` to allow only some system calls. If a profile from
-    `sandbox_init` can use these operations, the Sentry can have an
-    allow-list like seccomp on Linux. This is not tested yet.
-2.  **Run the Sentry and the gofer as a different user.** This needs a new
+1.  **Make the host program safe.** Write it in a memory-safe language, or
+    fuzz its system call layer with a Sentry that sends bad arguments.
+    Limit its XNU system calls: the Seatbelt profiles of Apple use the
+    operations `syscall-unix`, `syscall-mach` and `syscall-mig` to allow
+    only some system calls. If a profile from `sandbox_init` can use these
+    operations, the host program can have an allow-list like seccomp on
+    Linux. This is not tested yet.
+2.  **Run the host program and the gofer as a different user.** This needs a new
     user account on the Mac, which needs administrator access one time.
     Then an escape does not get the access of your user account.
-3.  **Limit resources.** The Sentry can limit the memory that the
-    application uses. `setrlimit` can limit the number of files and
+3.  **Limit resources.** The host program can limit the memory of the VM. `setrlimit` can limit the number of files and
     processes.
 4.  **Review and test.** Run all of the gVisor system call tests on macOS,
-    not only 60 binaries. Fuzz
-    the code that handles VM exits and VM memory. Do a security review of
-    the Hypervisor.framework platform before it goes into gVisor.
+    not only 60 binaries. Do a security review of the host program and of
+    the `hvf` platform before they go into gVisor.
 
 ## How to report a problem
 

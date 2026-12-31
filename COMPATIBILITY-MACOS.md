@@ -11,67 +11,48 @@ code.
 
 | Item | Value |
 |---|---|
-| Date | 2026-11-08 |
-| Branch and commit | `macos-port/prototype`, `84b8fae50` |
+| Date | 2026-12-31 |
+| Branch | `macos-port/hvf` (the Sentry inside the virtual machine) |
 | Mac | Apple M2 Max, 12 CPUs, 64 GB memory |
 | macOS | 26.6.2 |
 | Network | `--network=sandbox` (the default) |
-| Root filesystem | `docker export` of the image, as a directory (`rootfs/`) or as a tar file (see [File owners](#file-owners)) |
+| Root filesystem | `docker export` of the image, as a directory (`rootfs/`). For `postgres`, as a tar file (see [File owners](#file-owners)) |
 | Capabilities | The default capabilities of Docker (see [Capabilities](#capabilities)) |
 
 All images are `linux/arm64`. The client of each server test runs in the
 same container, because `runsc` on macOS cannot accept connections from the
-Mac yet.
+Mac yet. The application has 4 KiB pages, as on most Linux arm64 systems.
 
 ## Results
 
-| Image (digest) | Test | Result |
-|---|---|---|
-| `alpine:3.20` (`d9e853e87e55`) | `apk update`, `apk add curl jq git`, HTTPS request with `curl` | Pass |
-| `debian:bookworm-slim` (`734a72b3d614`) | `apt-get update`, `apt-get install curl ca-certificates python3`, HTTPS request | Pass |
-| `python:3.13-slim` (`09a17cad0266`) | `pip install numpy pandas requests`; numpy linear algebra, pandas, HTTPS with `requests`, `sqlite3`, `ssl`, `multiprocessing` with 4 processes | Pass |
-| `python:3.13-slim` (`09a17cad0266`) | `ThreadingHTTPServer` with 32 client threads, 3000 requests | Pass. 422 requests/s (Docker Desktop on the same Mac: 955 requests/s) |
-| `node:22-slim` (`5ec23b7c622b`) | `npm install express`; Express server with 200 requests, `worker_threads`, `crypto`, `zlib`, HTTPS with `fetch` | Pass |
-| `golang:1.23-alpine` (`383395b794df`) | `go get` of a module, `go build`, a program with 1000 goroutines and HTTPS, `go vet`, `go test strings sort` | Pass |
-| `nginx:alpine` (`713fc2ebfd92`) | Start `nginx` (workers run as user `nginx`), 200 requests with `wget` | Pass |
-| `redis:alpine` (`71885d8cc6e4`) | `redis-server`, `redis-cli`, `redis-benchmark` (SET, GET, INCR, LPUSH) | Pass. About 27000 SET and 31000 GET requests/s |
-| `postgres:16-alpine` (`aa6cb33cf4c1`) | `initdb`, `pg_ctl start`, SQL with 100000 rows, `pgbench` (4 clients, 10 s), `pg_ctl stop -m fast` | Pass, with the root filesystem as a tar file. About 3900 transactions/s, no failed transactions |
-| `busybox` | `dmesg`, interactive `sh`, OCI lifecycle (see [README](README.md)) | Pass |
-| `hello-world` | `/hello` | Pass |
-
-## Results with the `el1` platform
-
-With `--platform=el1` the Sentry runs inside the virtual machine (see the
-[README](README.md#the-sentry-inside-the-virtual-machine)). The tests are
-the same as in the table above, on the same Mac.
-
-| Item | Value |
-|---|---|
-| Date | 2026-12-30 |
-| Branch | `macos-port/prototype` |
-| Network | `--network=sandbox` (the default) |
-| Root filesystem | The image as a directory. For `postgres`, the image as a tar file |
-
 | Image | Test | Result |
 |---|---|---|
-| `alpine:3.20` | `apk update`, `apk add curl jq git`, HTTPS request with `curl` | Pass |
-| `python:3.13-slim` | `pip install numpy pandas requests`; numpy linear algebra, pandas, HTTPS with `requests`, `multiprocessing` with 4 processes | Pass in 15 of 15 runs. One earlier run did not end, because of [a macOS problem with file writes](SECURITY-MACOS.md#a-macos-problem-with-file-writes) that the branch now avoids |
-| `python:3.13-slim` | `ThreadingHTTPServer` with 32 client threads, 3000 requests | Pass. 876 to 2137 requests/s in 6 runs (`hvf` on the same day: 323 to 972 requests/s in 4 runs) |
-| `node:22-slim` | `npm install express`; Express server with 200 requests, `worker_threads`, `crypto`, `zlib`, HTTPS with `fetch` | Pass |
-| `golang:1.23-alpine` | `go get` of a module, `go build`, a program with 1000 goroutines and HTTPS, `go test strings` | Pass |
-| `nginx:alpine` | Start `nginx`, 200 requests with `wget` | Pass |
-| `redis:alpine` | `redis-server`, `redis-benchmark` (SET, GET, 50000 requests) | Pass. 48600 to 68900 SET and 62300 to 104800 GET requests/s in 5 runs (`hvf` on the same day: 39000 to 44800 SET and 44900 to 55600 GET in 3 runs) |
-| `postgres:16-alpine` | `initdb`, `pg_ctl start`, SQL with 100000 rows, `pgbench` (4 clients, 10 s), `pg_ctl stop -m fast` | Pass. 15900 and 17800 transactions/s in 2 runs, no failed transactions (`hvf` on the same day: 7800 in 1 run) |
+| `alpine:3.20` | `apk update`, `apk add curl jq git`, HTTPS request with `curl` | Pass. In 2 of 29 runs, `apk` printed `ca-certificates trigger: script exited with error 127` and the other steps passed. The cause is not known |
+| `python:3.13-slim` | `pip install numpy pandas requests`; numpy linear algebra, pandas, HTTPS with `requests`, `sqlite3`, `ssl`, `multiprocessing` with 4 processes | Pass |
+| `python:3.13-slim` | `ThreadingHTTPServer` with 32 client threads, 3000 requests | Pass |
+| `node:22-slim` | `npm install express`; Express server, `worker_threads`, `crypto`, `zlib`, HTTPS with `fetch` | Pass |
+| `golang:1.23-alpine` | `go get` of a module, `go build`, a program with 1000 goroutines and HTTPS, `go vet`, `go test strings sort` | Pass |
+| `nginx:alpine` | Start `nginx`, 200 requests with `curl` | Pass |
+| `redis:alpine` | `redis-server`, `redis-benchmark` (SET, GET, 50000 requests) | Pass. 64700 to 70000 SET and 106800 to 120200 GET requests/s in 3 runs |
+| `postgres:16-alpine` | `initdb`, `pg_ctl start`, SQL with 100000 rows, `pgbench` (4 clients, 10 s), `pg_ctl stop -m fast` | Pass. 12200 transactions/s in 1 run, no failed transactions |
 
-The numbers are from a few runs on a Mac that also did other work. They
-show the direction, not an exact ratio.
+The numbers are from a few runs on a Mac that also did other work.
 
-Also tested with `el1`: an interactive shell on a terminal (window size,
-line editing), and `create`, `start`, `state`, `exec`, `ps`, `kill`,
-`wait` and `delete`.
+Also tested:
 
-With `el1`, the application has 4 KiB pages, as on most Linux arm64
-systems. With `hvf` it has 16 KiB pages.
+-   An interactive shell on a terminal (window size, line editing).
+-   `create`, `start`, `exec` (also of a program that fails), `ps`, `kill`,
+    `wait` and `delete`.
+-   A bind mount that the application writes: files, directories, rename,
+    symbolic links, a file of 64 MiB with the same checksum on the Mac,
+    `fsync`, a shared mapping with `msync`, a SQLite database in WAL mode,
+    and a second, read-only mount of the same directory.
+-   An access to a mapped page after the file became shorter: the
+    application gets `SIGBUS`.
+
+Not tested on this branch: `debian`, `busybox` and `hello-world` (they
+passed with the earlier design), and a sandbox with more than one
+container.
 
 ## System call tests
 
@@ -85,19 +66,21 @@ scripts and the setup are in
 
 | Item | Value |
 |---|---|
-| Date | 2026-11-08 |
-| Commit | `54ffc20cf` |
+| Date | 2026-12-31 |
 | Network | `--network=none` |
 | Cases | 3092 |
-| Pass | 2993 |
-| Fail | 0 |
-| Skip | 99 (the tests skip these cases on gVisor, or on this platform) |
+| Pass | 2992 |
+| Fail | 2 |
+| Skip | 98 (the tests skip these cases on gVisor, or on this platform) |
 
-With `PLATFORM=el1` (2026-12-30), the same 60 binaries give 2992 passes,
-1 failure and 99 skips. The failure is
-`PrctlTest.OrphansReparentedToSubreaper`: its helper program was built for
-16 KiB pages and prints a warning on 4 KiB pages, which the test does not
-expect in the output.
+The two failures have their cause in the test binaries, which are from an
+earlier state of the source:
+
+-   `ExecTest.Setpgid`: gVisor changed `setpgid` for a session leader, and
+    changed the test with it. The old test expects the old behavior.
+-   `PrctlTest.OrphansReparentedToSubreaper`: its helper program was built
+    for 16 KiB pages and prints a warning on 4 KiB pages, which the test
+    does not expect in the output.
 
 The setup is the same as the Linux test runner (`//test/runner`), with
 these differences:
@@ -108,12 +91,6 @@ these differences:
     not run.
 -   `time_test` has no cases on `arm64`.
 
-Before the setup was the same as the runner, three cases failed. They were
-problems of the setup, not of gVisor: `ExecTest.SUIDExecGainsUID` and
-`ExecTest.SGIDExecGainsGID` need `--allow-suid`, and
-`PrctlTest.OrphansReparentedToSubreaper` needs a test helper that is built
-for 16 KiB pages.
-
 | Binary | Pass | Skip | Fail |
 |---|---|---|---|
 | `brk_test` | 1 | 0 | 0 |
@@ -123,7 +100,7 @@ for 16 KiB pages.
 | `dup_test` | 11 | 0 | 0 |
 | `epoll_test` | 23 | 0 | 0 |
 | `eventfd_test` | 11 | 0 | 0 |
-| `exec_test` | 73 | 0 | 0 |
+| `exec_test` | 72 | 0 | 1 |
 | `exit_test` | 6 | 0 | 0 |
 | `fcntl_test` | 96 | 0 | 0 |
 | `fork_test` | 22 | 0 | 0 |
@@ -133,7 +110,7 @@ for 16 KiB pages.
 | `itimer_test` | 4 | 0 | 0 |
 | `kill_test` | 13 | 0 | 0 |
 | `link_test` | 23 | 0 | 0 |
-| `lseek_test` | 14 | 1 | 0 |
+| `lseek_test` | 15 | 0 | 0 |
 | `madvise_test` | 18 | 0 | 0 |
 | `mkdir_test` | 7 | 0 | 0 |
 | `mmap_test` | 118 | 0 | 0 |
@@ -144,7 +121,7 @@ for 16 KiB pages.
 | `pipe_test` | 156 | 4 | 0 |
 | `poll_test` | 25 | 0 | 0 |
 | `ppoll_test` | 9 | 0 | 0 |
-| `prctl_test` | 13 | 0 | 0 |
+| `prctl_test` | 12 | 0 | 1 |
 | `pread64_test` | 12 | 0 | 0 |
 | `proc_test` | 157 | 0 | 0 |
 | `pty_test` | 121 | 1 | 0 |
@@ -179,22 +156,17 @@ for 16 KiB pages.
 
 ## Problems found and fixed
 
-The image tests found these problems in the macOS port. All of them are
-fixed.
+The tests found these problems in the macOS port. All of them are fixed.
 
-| Problem | Effect | Fix |
-|---|---|---|
-| The IPA registry called back into the page tables with its lock held. | `npm install` hung (a task waited for a lock that it held). | `fb0dad194` |
-| The guest virtual counter and the host counter were different. | The vDSO clocks moved only once each second. In Go, `time.Now()` did not change, and `go test` showed `0.000s`. | `bb9a3d1bf` |
-| Hypervisor.framework sometimes returns an undocumented "unknown" exit. | The task got `SIGKILL`. About one in three `initdb` runs failed, and a fast shutdown of PostgreSQL could hang. | `84b8fae50` |
-| The gofer used relative paths when the bundle path was relative. | `runsc create --bundle .` failed. | `efaed680e` |
-
-These problems were not found by an image, but are fixed:
-
-| Problem | Effect | Fix |
-|---|---|---|
-| A read of an ID register (`MRS`, for example of `MIDR_EL1`) by the application was not emulated. Linux emulates it. | The application got `SIGILL`. | `ed3b118b5` |
-| The default `--root` (`/var/run/runsc`) is writable only by root. | Each command needed `--root`. | `54ffc20cf`: the default is `$TMPDIR/runsc` |
+| Problem | Effect |
+|---|---|
+| macOS does not return from a write to a file from a shared mapping of the same file (see the [security model](SECURITY-MACOS.md#a-macos-problem-with-file-writes)). | The sandbox process could not be stopped. |
+| The host program dropped a control message that fits only without its padding, and failed on a message with no data. | The Sentry got no files from the gofer on its fast channel. `mmap` of a file of a bind mount failed with `ENODEV`. |
+| The host program stopped at an access to a page of a host file mapping after the end of the file. | `redis` and `nginx` did not start. An application could stop its sandbox. |
+| On macOS, `shutdown` of a Unix socket fails after the peer closed. | `runsc exec` of a program that ended quickly stopped the sandbox. |
+| The host program had no `fsync`. | `fsync` on a bind mount failed with `ENOSYS`. |
+| The host program sent one datagram for each I/O vector. | TCP connections through the network proxy timed out. |
+| A read of an ID register (`MRS`, for example of `MIDR_EL1`) by the application was not emulated. Linux emulates it. | numpy and Node.js did not start. |
 
 ## Differences from Docker
 
@@ -291,24 +263,14 @@ it.
 
 ## Performance
 
-These numbers are for information only. They are not benchmarks with
-statistics.
+No benchmarks with statistics are done for this branch. See the request
+rates in [Results](#results). A system call of the application does not
+leave the virtual machine. A system call of the Sentry to the host stops
+the virtual machine.
 
--   The Python HTTP server test (`ThreadingHTTPServer`, 32 client threads,
-    3000 requests) gave 3239 requests/s, and Docker Desktop on the same Mac
-    gave about 2640 requests/s (measured on 2026-12-30, with a listen
-    backlog of 128). With the default backlog of 5, the result of this test
-    changes by whole seconds from run to run in `runsc` and in Docker
-    Desktop, because connection attempts are dropped and sent again. An
-    earlier result of this document (422 against 955 requests/s) had that
-    problem.
--   A Python program that makes 5000 HTTP requests to a server in the same
-    process, one at a time, took 1.40 s. In Docker Desktop it took 1.3 to
-    1.4 s.
--   Each system call of the application stops the VM. A round trip costs
-    about 1 µs.
--   Startup of `runsc do` was about 24 ms for busybox and 37 ms for Python
-    (median of 20 runs, measured on 2026-11-07).
+With the default listen backlog of 5, the result of the Python HTTP server
+test changes by whole seconds from run to run, because connection attempts
+are dropped and sent again. Use a backlog of 128 to compare.
 
 ## Not tested
 

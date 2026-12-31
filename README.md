@@ -16,27 +16,37 @@ and [gvisor.dev](https://gvisor.dev).
 
 ## How it works
 
-`runsc` on macOS has the same process model as on Linux:
+`runsc` on macOS has the same process model as on Linux, and the Sentry
+runs as it does with the KVM platform:
 
--   The Sentry (the gVisor kernel) runs in its own process. It uses the new
-    `hvf` platform: the application runs at EL0 in a virtual machine of
-    Hypervisor.framework, and the Sentry handles its system calls on the host.
+-   The Sentry (the gVisor kernel) runs inside a virtual machine of
+    Hypervisor.framework, at EL1. The application runs at EL0 of the same
+    virtual machine. A system call of the application goes to the Sentry
+    and does not leave the virtual machine. All memory of the Sentry is
+    memory of the virtual machine. This is the `hvf` platform
+    (`pkg/sentry/platform/hvf`).
+-   The Sentry is the Linux build of the gVisor Sentry, not a macOS
+    program.
+-   `gvisor_hvf_host` (`runsc/hvfhost`) is a macOS program. It makes the
+    virtual machine, loads the Sentry, and does the Linux system calls of
+    the Sentry on macOS.
 -   The gofer serves the root filesystem and the bind mounts of the container
     to the Sentry, over lisafs.
 -   `runsc-netgofer` is the network proxy for `--network=sandbox`.
--   Seatbelt (`sandbox_init`) profiles confine the Sentry, the gofer and the
-    network proxy, in place of seccomp, namespaces and `pivot_root`.
+-   Seatbelt (`sandbox_init`) profiles confine `gvisor_hvf_host`, the gofer
+    and the network proxy, in place of seccomp, namespaces and `pivot_root`.
 
-`runsc` needs no root and no developer account. The Sentry binary is signed
+`runsc` needs no root and no developer account. `gvisor_hvf_host` is signed
 at build time with the `com.apple.security.hypervisor` entitlement.
 
-A second platform, `el1`, puts the Sentry inside the virtual machine, as
-the KVM platform does on Linux. See
-[The Sentry inside the virtual machine](#the-sentry-inside-the-virtual-machine).
+An earlier design, with the Sentry as a macOS process outside the virtual
+machine, is on the branch `macos-port/hvf-legacy`.
 
 ## Requirements
 
--   A Mac with Apple Silicon. Tested on macOS 26.6.
+-   A Mac with Apple Silicon and macOS 14.4 or later. Tested on macOS 26.6.
+-   The command line tools of Xcode (`xcode-select --install`), and lld to
+    link the Linux vDSO: `brew install lld`.
 -   [Bazelisk](https://github.com/bazelbuild/bazelisk):
     `brew install bazelisk`.
 -   Docker, only to get container images. Images must be `arm64`, which is
@@ -51,22 +61,26 @@ gVisor. The difference on macOS: no `sudo`. The default `--root` is
 
 ### Build `runsc`
 
-`runsc` looks for the Sentry and the network proxy in `gvisor-bin/` next to
-itself. In the root of this repository:
+`runsc` looks for the other programs in `gvisor-bin/` next to itself. The
+Sentry is a Linux binary, so its build has the `hvf` configuration. In the
+root of this repository:
 
 ```bash
-bazelisk build //runsc:runsc //runsc/cmd/sentry:gvisor_sentry_hvf //runsc/cmd/netgofer:runsc-netgofer
+bazelisk build //runsc:runsc //runsc/cmd/netgofer:runsc-netgofer //runsc/hvfhost:gvisor_hvf_host
+bazelisk build --config=hvf //runsc/cmd/sentry:gvisor_sentry_hvf
 
 mkdir -p ~/runsc-mac/gvisor-bin
-for f in $(bazelisk cquery --output=files '//runsc:runsc + //runsc/cmd/sentry:gvisor_sentry_hvf + //runsc/cmd/netgofer:runsc-netgofer' 2>/dev/null); do
-  case $f in
-    */runsc) cp -f "$f" ~/runsc-mac/ ;;
-    *)       cp -f "$f" ~/runsc-mac/gvisor-bin/ ;;
-  esac
-done
+rm -f ~/runsc-mac/runsc ~/runsc-mac/gvisor-bin/*
+cp "$(bazelisk cquery --output=files //runsc:runsc 2>/dev/null)" ~/runsc-mac/
+cp "$(bazelisk cquery --output=files //runsc/cmd/netgofer:runsc-netgofer 2>/dev/null)" ~/runsc-mac/gvisor-bin/
+cp "$(bazelisk cquery --output=files //runsc/hvfhost:gvisor_hvf_host 2>/dev/null)" ~/runsc-mac/gvisor-bin/
+cp "$(bazelisk cquery --config=hvf --output=files //runsc/cmd/sentry:gvisor_sentry_hvf 2>/dev/null)" ~/runsc-mac/gvisor-bin/gvisor_sentry
 chmod -R u+w ~/runsc-mac
 export PATH=~/runsc-mac:$PATH
 ```
+
+Remove the old files before you copy new ones, as the commands above do.
+macOS stops a signed program whose file was written again in place.
 
 ### Run an OCI container
 
@@ -150,55 +164,6 @@ runsc delete c1
 As on Linux, start `wait` before the container exits: when the sandbox is
 gone, `wait` cannot get its exit status.
 
-## The Sentry inside the virtual machine
-
-With `--platform=el1`, the Sentry runs inside the virtual machine, at EL1.
-The application runs at EL0 of the same virtual machine. A system call of
-the application goes to the Sentry and does not leave the virtual machine.
-This is how the KVM platform of gVisor works on Linux. All memory of the
-Sentry is memory of the virtual machine.
-
-The parts:
-
--   The Sentry is the Linux build of the gVisor Sentry
-    (`gvisor_sentry_el1`), with the `el1` platform
-    (`pkg/sentry/platform/el1`).
--   `gvisor_el1_host` (`runsc/el1host`) is a macOS program. It makes the
-    virtual machine, loads the Sentry, and does the Linux system calls of
-    the Sentry on macOS. It confines itself with a Seatbelt profile when
-    the Sentry installs its system call filter.
--   The gofer, the network proxy and `runsc` are the same as for `hvf`.
-
-Build and install the two more binaries. The Sentry is a Linux binary, so
-its build has the `el1` configuration:
-
-```bash
-bazelisk build //runsc/el1host:gvisor_el1_host
-bazelisk build --config=el1 //runsc/cmd/sentry:gvisor_sentry_el1
-
-rm -f ~/runsc-mac/gvisor-bin/gvisor_el1_host ~/runsc-mac/gvisor-bin/gvisor_sentry_el1
-cp "$(bazelisk cquery --output=files //runsc/el1host:gvisor_el1_host 2>/dev/null)" ~/runsc-mac/gvisor-bin/
-cp "$(bazelisk cquery --config=el1 --output=files //runsc/cmd/sentry:gvisor_sentry_el1 2>/dev/null)" ~/runsc-mac/gvisor-bin/
-chmod -R u+w ~/runsc-mac
-```
-
-Remove an old `gvisor_el1_host` before you copy a new one. macOS stops a
-signed program whose file was written again in place.
-
-Then give the flag to each `runsc` command:
-
-```bash
-runsc --platform=el1 run c1
-runsc --platform=el1 exec c1 ps
-```
-
-`el1` is newer than `hvf` and has had less testing. It needs macOS 14.4 or
-later. Known problems:
-
--   The virtual machine has 16 GiB of memory for the Sentry and the
-    application, and does not give memory back to macOS before the sandbox
-    stops.
-
 ## Compatibility
 
 These images work on macOS: `alpine`, `debian`, `python` (with `pip`,
@@ -207,7 +172,7 @@ numpy and pandas), `node` (with `npm` and Express), `golang`, `nginx`,
 capabilities, a writable root filesystem, and the file owners of the image.
 
 60 of the gVisor system call test binaries (about 3100 test cases) run on
-macOS, with no failures.
+macOS. Two test cases fail, and the cause of each is in the test binaries.
 
 See [the compatibility list](COMPATIBILITY-MACOS.md) for the images that we
 tried, the system call tests, the results, and the setup that each image
@@ -225,6 +190,14 @@ and `$TMPDIR/runsc` if not.
 -   `--network=none` gives the container only a loopback interface.
     `--network=sandbox` (the default) gives it TCP, UDP and DNS through
     `runsc-netgofer`.
+
+## Known limits
+
+-   The virtual machine has 16 GiB of memory for the Sentry and the
+    application, and does not give memory back to macOS before the sandbox
+    stops.
+-   `gvisor_hvf_host` is new C code that has had no review.
+-   A sandbox with more than one container is not tested.
 
 ## Not supported on macOS yet
 
