@@ -1,4 +1,5 @@
 load("//pkg/seccomp/precompiledseccomp:defs.bzl", "precompiled_seccomp_rules")
+
 # The go_library rule is imported as a different name in this case,
 # in order to avoid automated tooling doing the wrong thing with the
 # operating-specific dependencies listed below.

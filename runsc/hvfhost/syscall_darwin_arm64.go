@@ -299,7 +299,7 @@ func (t *gthread) doSyscall(nr uint64, a *[6]uint64) int64 {
 	case sysNewfstatat:
 		return doFstatat(a)
 	case sysFaccessat, sysFaccessat2:
-		path, ok := strIn(a[1], pathLen)
+		path, ok := stringIn(a[1], pathLen)
 		if !ok {
 			return lEFAULT
 		}
@@ -313,7 +313,7 @@ func (t *gthread) doSyscall(nr uint64, a *[6]uint64) int64 {
 		}
 		return errOf(unix.Faccessat(dir, path, uint32(a[2]), 0))
 	case sysReadlinkat:
-		path, ok := strIn(a[1], pathLen)
+		path, ok := stringIn(a[1], pathLen)
 		if !ok {
 			return lEFAULT
 		}

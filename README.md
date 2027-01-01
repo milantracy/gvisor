@@ -131,8 +131,13 @@ The output is the gVisor kernel log:
 rm config.json
 runsc spec -- sh
 sed -i '' 's/"process": {/"process": {"terminal": true,/' config.json
+echo "nameserver 10.0.2.2" > rootfs/etc/resolv.conf
 runsc run shell
 ```
+
+`docker export` writes an empty `/etc/resolv.conf`, so the `echo` line
+gives the container a DNS server (see
+[Compatibility](COMPATIBILITY-MACOS.md#dns)).
 
 The shell is interactive (line editing, window size, Ctrl-C). Try `uname -a`,
 `ps` and `wget -qO- http://example.com`. `exit 3` makes `runsc` exit with
@@ -209,6 +214,9 @@ and `$TMPDIR/runsc` if not.
 -   cgroups and resource limits.
 -   Device gofers, ID-mapped mounts, `nvproxy`, TPU and RDMA.
 -   `amd64` images.
+-   Docker and containerd as the caller of `runsc`. Their daemons on a Mac
+    run in a Linux VM and cannot start a macOS program. `runsc` runs OCI
+    bundles directly, as in the quick start.
 
 In the guest, `tty` prints "not a tty" on a terminal. `runsc` on Linux does
 the same: the terminal has no path in the guest.

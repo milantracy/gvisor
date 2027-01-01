@@ -536,8 +536,8 @@ func copyIn(va uint64, dst []byte) (ok bool) {
 	return true
 }
 
-// strIn reads a string of the program that has less than limit bytes.
-func strIn(va uint64, limit int) (s string, ok bool) {
+// stringIn reads a string of the program that has less than limit bytes.
+func stringIn(va uint64, limit int) (s string, ok bool) {
 	defer catchFault(&ok)
 	var buf [pathLen]byte
 	n := 0

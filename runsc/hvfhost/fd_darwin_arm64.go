@@ -494,7 +494,7 @@ func linuxOnly(path string) bool {
 }
 
 func doOpen(a *[6]uint64) int64 {
-	path, ok := strIn(a[1], pathLen)
+	path, ok := stringIn(a[1], pathLen)
 	if !ok {
 		return lEFAULT
 	}
@@ -557,7 +557,7 @@ func doFstatat(a *[6]uint64) int64 {
 		lAtEmptyPath       = 0x1000
 		lAtSymlinkNofollow = 0x100
 	)
-	path, ok := strIn(a[1], pathLen)
+	path, ok := stringIn(a[1], pathLen)
 	if !ok {
 		return lEFAULT
 	}

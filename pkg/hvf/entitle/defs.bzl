@@ -18,11 +18,11 @@ def hvf_signed_binary(name, binary, out = None, **kwargs):
         name = name,
         srcs = [binary, entitlements],
         outs = [name + "_signed/" + (out or name)],
-        cmd = ("cp $(location {binary}) $@ && chmod u+w $@ && " +
-               "/usr/bin/codesign -f -s - --entitlements $(location {entitlements}) $@").format(
+        cmd = ("cp $(execpath {binary}) $@ && chmod u+w $@ && " +
+               "/usr/bin/codesign -f -s - --entitlements $(execpath {entitlements}) $@").format(
             binary = binary,
             entitlements = entitlements,
         ),
         executable = True,
-        **kwargs
+        **kwargs,
     )

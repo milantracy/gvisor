@@ -107,7 +107,7 @@ _DARWIN_CC = (
     "LLD=$$(PATH=$$PATH:/opt/homebrew/bin:/usr/local/bin command -v ld.lld) || " +
     "{ echo 'ld.lld not found; run: brew install lld' >&2; exit 1; }; " +
     "clang --ld-path=$$LLD " +
-    "--sysroot=$$(dirname $(location @linux_sysroot//:sysroot/root)) "
+    "--sysroot=$$(dirname $(execpath @linux_sysroot//:sysroot/root)) "
 )
 
 # The vDSO for macOS hosts: Apple clang, lld from Homebrew, and Linux headers
@@ -130,9 +130,9 @@ genrule(
     ],
     outs = ["vdso_darwin_host.so"],
     cmd = select({
-        ":darwin_host_amd64": _DARWIN_CC + "--target=x86_64-linux-gnu ",
-        ":darwin_host_arm64": _DARWIN_CC + "--target=aarch64-linux-gnu ",
-    }) +
+              ":darwin_host_amd64": _DARWIN_CC + "--target=x86_64-linux-gnu ",
+              ":darwin_host_arm64": _DARWIN_CC + "--target=aarch64-linux-gnu ",
+          }) +
           "-I. " +
           "-O2 " +
           "-std=c++11 " +
@@ -148,13 +148,13 @@ genrule(
           "-Wl,-z,max-page-size=4096 " +
           "-Wl,-z,common-page-size=4096 " +
           select_arch(
-              amd64 = "-Wl,-T$(location vdso_amd64.lds) ",
-              arm64 = "-Wl,-T$(location vdso_arm64.lds) ",
+              amd64 = "-Wl,-T$(execpath vdso_amd64.lds) ",
+              arm64 = "-Wl,-T$(execpath vdso_arm64.lds) ",
               no_match_error = "unsupported architecture",
           ) +
           "-o $@ " +
-          "$(location vdso.cc) " +
-          "$(location vdso_time.cc)",
+          "$(execpath vdso.cc) " +
+          "$(execpath vdso_time.cc)",
     tags = ["manual"],
     target_compatible_with = select({
         ":darwin_host_enabled": [],

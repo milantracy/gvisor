@@ -38,8 +38,8 @@ go_test(
     name = "forwardcmd_test",
     size = "small",
     srcs = ["statefile_test.go"],
-    target_compatible_with = ["@platforms//os:linux"],
     embed = [":forwardcmd"],
+    target_compatible_with = ["@platforms//os:linux"],
     deps = [
         "//pkg/state/statefile",
         "//pkg/test/capabilitytest",

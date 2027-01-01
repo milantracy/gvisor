@@ -1,4 +1,3 @@
-
 load("//pkg/hvf/entitle:defs.bzl", "hvf_signed_binary")
 load("//tools:defs.bzl", "go_binary", "go_library")
 

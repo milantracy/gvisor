@@ -24,11 +24,12 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"syscall"
+
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
-	"syscall"
 )
 
 // nsCloneFlag returns the clone flag that can be used to set a namespace of

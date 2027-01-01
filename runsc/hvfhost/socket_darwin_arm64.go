@@ -153,11 +153,11 @@ func (t *gthread) doMsg(send bool, fd int, msgp, lFlags uint64) int64 {
 			if !copyIn(control, c[:]) {
 				return lEFAULT
 			}
-			clen, level, typ := le.Uint64(c[:]), le.Uint32(c[8:]), le.Uint32(c[12:])
-			if clen < lCmsghdrLen || level != lSolSocket || typ != lScmRights || (clen-lCmsghdrLen)/4 > maxPassFDs {
+			ctlLen, level, typ := le.Uint64(c[:]), le.Uint32(c[8:]), le.Uint32(c[12:])
+			if ctlLen < lCmsghdrLen || level != lSolSocket || typ != lScmRights || (ctlLen-lCmsghdrLen)/4 > maxPassFDs {
 				return lEINVAL
 			}
-			n := int((clen - lCmsghdrLen) / 4)
+			n := int((ctlLen - lCmsghdrLen) / 4)
 			var gfds [maxPassFDs * 4]byte
 			if !copyIn(control+lCmsghdrLen, gfds[:n*4]) {
 				return lEFAULT
@@ -208,13 +208,13 @@ func (t *gthread) doMsg(send bool, fd int, msgp, lFlags uint64) int64 {
 	fault := false
 	hctl = hctl[:min(int(hlen), len(hctl))]
 	for len(hctl) >= hCmsghdrLen {
-		clen := int(le.Uint32(hctl[0:]))
-		if clen < hCmsghdrLen || clen > len(hctl) {
+		ctlLen := int(le.Uint32(hctl[0:]))
+		if ctlLen < hCmsghdrLen || ctlLen > len(hctl) {
 			break
 		}
 		level, typ := le.Uint32(hctl[4:]), le.Uint32(hctl[8:])
-		data := hctl[hCmsghdrLen:clen]
-		hctl = hctl[min((clen+3)&^3, len(hctl)):]
+		data := hctl[hCmsghdrLen:ctlLen]
+		hctl = hctl[min((ctlLen+3)&^3, len(hctl)):]
 		if level != unix.SOL_SOCKET || typ != unix.SCM_RIGHTS {
 			continue
 		}
