@@ -337,12 +337,55 @@ Later on 2026-12-31 (`macos-port/hvf` at `5b32f65a0c`):
     its guest-physical address. Ranges under 1 MiB do not go back
     (pgbench was 6% slower with them).
 
+Later on 2026-12-31 (`macos-port/hvf` at `146a2babce`): the host program
+is Go.
+
+-   `runsc/hvfhost` is a Go package (17 files, about 5900 lines) with the
+    binary in `runsc/hvfhost/cmd`. `hvfhost.c` and the clang genrules are
+    gone. `pkg/hvf` (from `macos-port/hvf-legacy`) has the calls of
+    Hypervisor.framework with no cgo; `hvf_signed_binary` signs the
+    binary. The target and the output path did not change
+    (`//runsc/hvfhost:gvisor_hvf_host`).
+-   Differences from the C program: each address from the Sentry, or from
+    its page tables, is an index into one slice with all guest-physical
+    memory; the table of file descriptors has a lock and each file a
+    reference count, so the `dup3` and close races of the C program are
+    gone; an epoll instance and an eventfd close their host files.
+-   Design facts: each thread of the Sentry is a goroutine locked to a
+    host thread with its vCPU. Waits (futex, sleep) use
+    `os_sync_wait_on_address`, not Go channels. `SIGUSR1` still stops a
+    host call that waits: the program removes `SA_RESTART` from the
+    handler of the Go runtime. A fault of the host program in a page of a
+    host file after the end of the file is a Go panic that becomes
+    `EFAULT` (`debug.SetPanicOnFault`). The first step of `Main` finds
+    the inherited file descriptors, and skips the kqueue of the Go
+    runtime.
+-   Tests on the Go program: the 11 platform tests pass; the images
+    (alpine, python, node, golang, nginx, redis, postgres, a shell on a
+    terminal), lifecycle, bind mounts, three containers in one sandbox,
+    200 starts and the memory return test pass; the 60 system call test
+    binaries give the same result as the C program (3242 cases: 3150
+    pass, 91 skip, 1 fail). Fuzz: 660 runs with the race detector of Go,
+    no error of the host program and no race report. `run.py` now looks
+    for a panic of the host program and for race reports. The race build
+    is made with the Go tool outside Bazel (see `hvffuzz/README.md`).
+-   Speed against the C program (5 runs each, medians): start, CPU,
+    fork+exec, file write and first touch of memory are equal within the
+    noise; redis SET/GET and pgbench are about 5% to 7% slower. Cause:
+    each exit of the vCPU costs about 60 ns more (840 ns against 760 ns
+    for an empty system call of the Sentry), from the Go runtime at each
+    call out of Go. One batch for "set result, run, read the system
+    call" and direct calls for file descriptors that are not blocking
+    took the redis difference from about 8% down. The CPU profiler of Go
+    (SIGPROF) makes the guest spin at start; use `sample` on a build
+    that is not stripped.
+-   `runsc wait` after `kill` gives status 128, not 137, with the C and
+    the Go program. Not examined.
+
 Next steps (all on `macos-port/hvf`):
 
-1.  Make the host program safe. The fuzz test is a start. Next: locks
-    for the table of file descriptors, a review, and the decision about
-    a rewrite in Go. Limit its XNU system calls if a Seatbelt profile
-    can do that.
+1.  Review the host program, the `_unsafe.go` files first. Limit its
+    XNU system calls if a Seatbelt profile can do that.
 2.  `epoll` for file types that `kqueue` does not take.
 3.  Run more of the system call test binaries (254 in all).
 4.  Lint, the unit tests of upstream, and a line-by-line review of the
