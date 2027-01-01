@@ -382,6 +382,26 @@ is Go.
 -   `runsc wait` after `kill` gives status 128, not 137, with the C and
     the Go program. Not examined.
 
+Checks for the RFC (gvisor/gvisor#19116, filed by the user on 2026-12-31;
+`macos-port/hvf` at `1ecc37e9d8`):
+
+-   The README quick start passes from a new clone of the branch. The
+    shell step now writes `/etc/resolv.conf` (`docker export` leaves it
+    empty).
+-   `tools/lint.sh --bazel=bazelisk` runs on the Mac with no Docker.
+    goimports, buildifier, spelling and cpplint pass after fixes.
+    clang-format does not run there (the script gets a Linux binary).
+-   Linux builds: a cross build from the Mac cannot show them, because
+    the build runs Linux programs (`PrecompileSeccomp`). In the Docker
+    container, `make build TARGETS="//runsc:runsc
+    //pkg/sentry/platform/..."` passes for arm64, and
+    `make build BAZEL_OPTIONS=--config=x86_64 TARGETS=//runsc:runsc` for
+    amd64. `make` then ends with an error of its own shell code after
+    Bazel reports success. The unit tests and the Linux system call
+    tests were not run.
+-   `make -pn` in a worktree starts its Docker build container and makes
+    its cache volume. Do not use it to read Makefile variables.
+
 Next steps (all on `macos-port/hvf`):
 
 1.  Review the host program, the `_unsafe.go` files first. Limit its
