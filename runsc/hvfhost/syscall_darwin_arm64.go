@@ -447,8 +447,8 @@ func (t *gthread) doSyscall(nr uint64, a *[6]uint64) int64 {
 		return t.doSocketCall(nr, a)
 	case sysSeccomp:
 		// A filter of Linux system calls has no function on this host.
-		// This process confines itself in its place.
-		return confine()
+		// This process has a Seatbelt profile in its place.
+		return 0
 	case sysMemfdCreate:
 		f := newFile(fdMemfd, -1)
 		f.mem = &memfile{}
@@ -738,11 +738,15 @@ func (t *gthread) doSyscall(nr uint64, a *[6]uint64) int64 {
 		must(b.Do())
 		b.Reset()
 		c.x[0] = 0
+		c.cpsr = guestPstate(c.cpsr)
 		c.sp = a[1]
 		if a[0]&cloneSettls != 0 {
 			c.tpidr = a[3]
 		}
-		c.tid = threadsMade.Add(1)
+		if c.tid = tidAlloc(); c.tid == 0 {
+			return lEAGAIN
+		}
+		threadsMade.Add(1)
 		go c.run()
 		return int64(c.tid)
 	case sysHvfMapUpper:

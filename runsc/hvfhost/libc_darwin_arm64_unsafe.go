@@ -17,6 +17,7 @@
 package hvfhost
 
 import (
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -163,6 +164,8 @@ func hostMsg(send bool, fd int, iov []iovec, control []byte, flags int, now bool
 		call = syscall_rawSyscall
 	}
 	r := result2(call(fn, uintptr(fd), uintptr(unsafe.Pointer(&h)), uintptr(flags)))
+	runtime.KeepAlive(iov)
+	runtime.KeepAlive(control)
 	return r, h.controllen, h.flags
 }
 

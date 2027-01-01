@@ -340,6 +340,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// Files passed with --pass-fd may be directories.
 	_ = donation.DonateAndTransferCustomFiles(cmd, nextFD, args.PassFiles)
 
+	// The host layer gives only these files to the Sentry.
+	cmd.Env = append(cmd.Env, "HVF_FDS="+strconv.Itoa(3+len(cmd.ExtraFiles)))
+
 	// Add container ID as the last argument.
 	cmd.Args = append(cmd.Args, s.ID)
 
@@ -386,8 +389,16 @@ func goferDirs(spec *specs.Spec) []string {
 	for _, d := range dirs {
 		// Seatbelt matches real paths.
 		r, err := filepath.EvalSymlinks(d)
+		if err == nil {
+			r, err = filepath.Abs(r)
+		}
 		if err != nil {
 			log.Warningf("Cannot resolve gofer directory %q: %v", d, err)
+			continue
+		}
+		if strings.Contains(r, "\n") {
+			// A line break is the separator of HVF_GOFER_DIRS.
+			log.Warningf("Gofer directory %q has a line break in its path: the Sentry cannot use fstat on its files that are not open for reading", r)
 			continue
 		}
 		real = append(real, r)

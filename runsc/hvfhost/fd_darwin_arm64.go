@@ -19,6 +19,7 @@ package hvfhost
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -177,14 +178,20 @@ func (f *file) pollable() int {
 	return -1
 }
 
-// isRegular returns true if f is a regular file of the host.
+// isRegular returns false if f is known to be a pipe, a socket or a
+// character device of the host. A file of the host with a type that is not
+// known gets the treatment of a regular file.
 func (f *file) isRegular() bool {
 	r := f.regular.Load()
 	if r == 0 {
 		var st unix.Stat_t
-		r = -1
-		if unix.Fstat(f.host, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
-			r = 1
+		if unix.Fstat(f.host, &st) != nil {
+			return true
+		}
+		r = 1
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFIFO, unix.S_IFSOCK, unix.S_IFCHR:
+			r = -1
 		}
 		f.regular.Store(r)
 	}
@@ -446,8 +453,9 @@ func (t *gthread) doRW(f *file, va, n uint64, at bool, off uint64, write bool) i
 	}
 }
 
-// Files of Linux that the host does not have. The program gets a memory
-// file with the content.
+// Files that the program does not open on the host: files of Linux that
+// the host does not have, and the time zone of the host. The program gets a
+// memory file with the content.
 var linuxFiles = map[string][]byte{
 	"/proc/sys/vm/mmap_min_addr": []byte("65536\n"),
 }
@@ -478,9 +486,17 @@ func hostHwcap() uint64 {
 	return hwcap
 }
 
-// linuxFilesInit makes /proc/self/auxv and /proc/cpuinfo.
+// localtime is the file of the time zone of the host. The Go runtime of the
+// program reads it.
+const localtime = "/etc/localtime"
+
+// linuxFilesInit makes /proc/self/auxv and /proc/cpuinfo, and reads the
+// time zone of the host.
 func linuxFilesInit(auxv []byte) {
 	linuxFiles["/proc/self/auxv"] = auxv
+	if zone, err := os.ReadFile(localtime); err == nil {
+		linuxFiles[localtime] = zone
+	}
 	tb, _ := unix.SysctlUint64("hw.tbfrequency")
 	// Linux shows two times the frequency of the timer as BogoMIPS. 0x61
 	// is Apple.

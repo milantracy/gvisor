@@ -242,6 +242,14 @@ func main() {
 
 	// File descriptors of each kind that gvisor_hvf_host has.
 	fds := []uintptr{0, 1, 2, ^uintptr(0), ^uintptr(99) /* AT_FDCWD */, 1 << 20}
+	// The files of the host that the parent process gives: gvisor_hvf_host
+	// lets this program open no file of the host by path.
+	for fd := uintptr(3); fd < 64; fd++ {
+		var st syscall.Stat_t
+		if _, _, errno := syscall.Syscall(syscall.SYS_FSTAT, fd, uintptr(unsafe.Pointer(&st)), 0); errno == 0 {
+			fds = append(fds, fd)
+		}
+	}
 	var pair [2]int32
 	_, _, errno = syscall.Syscall(syscall.SYS_PIPE2, uintptr(unsafe.Pointer(&pair)), oNonblock, 0)
 	must("pipe2", errno)

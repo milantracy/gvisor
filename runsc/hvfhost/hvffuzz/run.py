@@ -17,9 +17,8 @@
 Usage: run.py HOST HVFFUZZ WORKDIR FIRST_SEED COUNT [JOBS]
 
 HOST is a build of gvisor_hvf_host, best with the race detector of Go.
-Each run is in a Seatbelt profile that lets the host program write only in
-WORKDIR, use no network, send no signal to other processes and start no
-program.
+The host program confines itself with its Seatbelt profile before hvffuzz
+runs, so hvffuzz cannot open a file, use the network or start a program.
 
 A run is an error of the host program if a signal stopped it, if the Go
 runtime of the host program stopped it (a panic or a fatal error), or if
@@ -42,15 +41,6 @@ JOBS = int(sys.argv[6]) if len(sys.argv) > 6 else 4
 # The time of the calls of one run, and the limit for the run.
 MILLISECONDS, LIMIT = 3000, 15
 
-PROFILE = """(version 1)
-(allow default)
-(deny file-write* (require-not (require-any (subpath "%s") (literal "/dev/null"))))
-(deny network*)
-(deny signal (target others))
-(deny process-exec (require-not (literal "%s")))
-(deny process-fork)
-""" % (os.path.realpath(WORK), os.path.realpath(HOST))
-
 # A panic or a fatal error of the Go runtime of the host program: the stack
 # has a function of its packages. hvffuzz is a Go program also, but its
 # package is main. The last pattern is a report of the race detector.
@@ -61,11 +51,21 @@ KEEP = 1 << 20
 
 def one(seed):
     env = dict(os.environ, GORACE="halt_on_error=1")
-    cmd = ["/usr/bin/sandbox-exec", "-p", PROFILE, HOST, FUZZ, str(seed), str(MILLISECONDS), "4"]
+    cmd = [HOST, FUZZ, str(seed), str(MILLISECONDS), "4"]
+    # Files of the host for hvffuzz, which cannot open a file by path: a
+    # file to read and write, the same file to read only, a directory and
+    # a device.
+    path = os.path.join(WORK, "file-%d" % seed)
+    with open(path, "wb") as f:
+        f.write(os.urandom(1 << 16))
+    files = [os.open(path, os.O_RDWR), os.open(path, os.O_RDONLY),
+             os.open(WORK, os.O_RDONLY), os.open("/dev/null", os.O_RDWR)]
     # The output is a pipe: hvffuzz writes much to it, and can also change
     # the size of a file.
     p = subprocess.Popen(cmd, cwd=WORK, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.PIPE)
+                         stderr=subprocess.PIPE, pass_fds=files)
+    for fd in files:
+        os.close(fd)
     timer = threading.Timer(LIMIT, p.kill)
     timer.start()
     head, tail, report = b"", b"", None
@@ -81,6 +81,7 @@ def one(seed):
         if m and report is None:
             report = tail[m.start():].split(b"\n")[0]
     rc = p.wait()
+    os.remove(path)
     timed_out = not timer.is_alive()
     timer.cancel()
     if timed_out:

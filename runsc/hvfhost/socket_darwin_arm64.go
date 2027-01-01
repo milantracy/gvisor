@@ -183,8 +183,10 @@ func (t *gthread) doMsg(send bool, fd int, msgp, lFlags uint64) int64 {
 		r, _, _ := hostMsg(true, f.host, iov, hctl, msgFlagsIn(lFlags), lFlags&lMsgDontwait != 0 || f.nonblock.Load())
 		return r
 	}
+	// A message that stays in the socket gives no control data: the host
+	// gives file descriptors only when the message leaves the socket.
 	var hctl []byte
-	if control != 0 && controllen > 0 {
+	if control != 0 && controllen > 0 && lFlags&lMsgPeek == 0 {
 		hctl = ctl
 	}
 	r, hlen, hflags := hostMsg(false, f.host, iov, hctl, msgFlagsIn(lFlags), lFlags&lMsgDontwait != 0 || f.nonblock.Load())

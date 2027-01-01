@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -169,10 +170,22 @@ func Main() {
 	// with the same numbers. This is the first step, before the Go
 	// runtime opens a file. The Go runtime can have a kqueue already; the
 	// parent gives none.
+	//
+	// HVF_FDS=N in the environment: the parent gives the files 3 to N-1,
+	// and the program gets no other file. Without it, the program gets
+	// all files with a number below 64.
 	inherited := []int{0, 1, 2}
-	for fd := 3; fd < 64; fd++ {
-		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil && !isKqueue(fd) {
-			inherited = append(inherited, fd)
+	if n, err := strconv.Atoi(os.Getenv("HVF_FDS")); err == nil {
+		for fd := 3; fd < min(n, maxFDs); fd++ {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil {
+				inherited = append(inherited, fd)
+			}
+		}
+	} else {
+		for fd := 3; fd < 64; fd++ {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil && !isKqueue(fd) {
+				inherited = append(inherited, fd)
+			}
 		}
 	}
 	for _, fd := range inherited {
@@ -325,11 +338,13 @@ func Main() {
 		die("cannot make the first stack")
 	}
 
+	confine()
+
 	t := newThread()
 	t.pc = entry
 	t.cpsr = pstateEL1h
 	t.sp = sp
-	t.tid = 1
+	t.tid = tidAlloc()
 	threadsMade.Store(1)
 	go t.run()
 	// The threads of the program stop this process with exit_group.

@@ -28,12 +28,20 @@
 // from memory that the Sentry can write (which includes the page tables),
 // is an index into one slice that has all guest-physical memory.
 //
+// Before the first instruction of the Sentry runs, the program applies a
+// Seatbelt profile to itself: no access to files by path, no network, and
+// an allow-list of the calls of the host kernel.
+//
 // Environment:
 //
-//	HVF_TRACE=FILE  write each system call to FILE.
-//	HVF_STATS=1     write the counters of the program at the end.
-//	HVF_KEEP_RAM=1  do not give memory of the guest RAM back to the host.
-//	HVF_RAM_DEBUG=1 stop at an access to memory that went back to the host.
+//	HVF_FDS=N          the parent gives the files 3 to N-1 to the Sentry.
+//	HVF_GOFER_DIRS=... the directories that the gofer serves, one on each line.
+//	HVF_TRACE=FILE     write each system call to FILE.
+//	HVF_STATS=1        write the counters of the program at the end.
+//	HVF_KEEP_RAM=1     do not give memory of the guest RAM back to the host.
+//	HVF_RAM_DEBUG=1    stop at an access to memory that went back to the host.
+//	HVF_NO_CONFINE=1   do not apply the Seatbelt profile. The program prints a
+//	                   warning. runsc does not set this.
 //
 // The package has code only on darwin/arm64.
 package hvfhost

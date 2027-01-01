@@ -42,14 +42,24 @@ func ramInit(size uint64) error {
 	return unix.Mprotect(ram[:ramSize], unix.PROT_READ|unix.PROT_WRITE)
 }
 
+// inRAM returns true if the host address addr is in ram.
+func inRAM(addr uintptr) bool {
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(ram)))
+	return addr >= base && addr-base < uintptr(len(ram))
+}
+
 // vmMap puts ram[ipa:ipa+size] in the guest-physical address space.
 func vmMap(ipa, size uint64, flags hvf.MemoryFlags) error {
+	_ = ram[ipa : ipa+size]
 	return hvf.Map(uintptr(unsafe.Pointer(&ram[ipa])), ipa, size, flags)
 }
 
-// mapFixed replaces ram[ipa:ipa+span] with a new mapping.
+// mapFixed replaces ram[ipa:ipa+span], which is in the window for host
+// files, with a new mapping.
 func mapFixed(ipa, span uint64, prot, flags, fd int, off int64) error {
-	_ = ram[ipa+span-1]
+	if ipa < ramSize || span == 0 || span > windowEnd || ipa > windowEnd-span {
+		die("a mapping of a host file is not in the window")
+	}
 	_, err := unix.MmapPtr(fd, off, unsafe.Pointer(&ram[ipa]), uintptr(span), prot, flags|unix.MAP_FIXED)
 	return err
 }

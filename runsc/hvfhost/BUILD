@@ -10,6 +10,7 @@ go_library(
     name = "hvfhost",
     srcs = [
         "abi_darwin_arm64.go",
+        "calls_darwin_arm64.go",
         "confine_darwin_arm64.go",
         "fd_darwin_arm64.go",
         "futex_darwin_arm64.go",

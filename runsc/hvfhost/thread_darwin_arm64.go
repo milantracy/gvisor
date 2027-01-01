@@ -83,8 +83,14 @@ type gthread struct {
 const maxThreads = 4096
 
 var (
+	// threadsMu guards threads, tidUsed and tidLast.
 	threadsMu sync.Mutex
 	threads   [maxThreads]*gthread
+
+	// tidUsed[n] is true if a thread has the ID n. tidLast is the ID
+	// that tidAlloc gave last.
+	tidUsed [maxThreads]bool
+	tidLast uint64
 
 	threadsMade                                                   atomic.Uint64
 	exitsTotal, demandFaults, flushes, irqsInjected, unknownTotal atomic.Uint64
@@ -93,6 +99,24 @@ var (
 
 func newThread() *gthread {
 	return &gthread{}
+}
+
+// tidAlloc returns an ID for a new thread, or 0 if the program has
+// maxThreads-1 threads. It starts after the ID that it gave last, so a
+// new thread does not get the ID of a thread that stopped a short time
+// before.
+func tidAlloc() uint64 {
+	threadsMu.Lock()
+	defer threadsMu.Unlock()
+	for i := uint64(1); i < maxThreads; i++ {
+		tid := (tidLast+i-1)%(maxThreads-1) + 1
+		if !tidUsed[tid] {
+			tidUsed[tid] = true
+			tidLast = tid
+			return tid
+		}
+	}
+	return 0
 }
 
 func must(err error) {
@@ -247,9 +271,7 @@ func (t *gthread) run() {
 		}
 	}
 	threadsMu.Lock()
-	if t.tid < maxThreads {
-		threads[t.tid] = t
-	}
+	threads[t.tid] = t
 	threadsMu.Unlock()
 
 	ex := v.Exit()
@@ -344,9 +366,8 @@ func (t *gthread) run() {
 		case sysExit:
 			tracef("[%d] exit\n", t.tid)
 			threadsMu.Lock()
-			if t.tid < maxThreads {
-				threads[t.tid] = nil
-			}
+			threads[t.tid] = nil
+			tidUsed[t.tid] = false
 			threadsMu.Unlock()
 			must(v.Destroy())
 			// The goroutine ends with its thread locked, so the host

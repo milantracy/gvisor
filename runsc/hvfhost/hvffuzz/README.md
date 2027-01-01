@@ -19,6 +19,10 @@ from seed 1, 8 at a time:
 runsc/hvfhost/hvffuzz/run.py gvisor_hvf_host hvffuzz /tmp/hvffuzz 1 500 8
 ```
 
+`gvisor_hvf_host` confines itself, so `hvffuzz` cannot open a file of the
+Mac by path. `run.py` gives each run four open files: a file to read and
+write, the same file to read only, a directory and `/dev/null`.
+
 `run.py` prints each seed with a host error, and keeps the output of that
 run in the work directory. A host error is a signal that stops
 `gvisor_hvf_host`, or a panic or a fatal error of its Go runtime. `timeout`

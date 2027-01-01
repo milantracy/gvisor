@@ -499,11 +499,22 @@ func uptr(va uint64, write bool) []byte {
 // the Go runtime makes a panic (debug.SetPanicOnFault).
 func catchFault(ok *bool) {
 	if r := recover(); r != nil {
-		if _, fault := r.(interface{ Addr() uintptr }); !fault || releaseDebug {
+		// A fault at an address that is not in ram is an error of
+		// this process.
+		if f, fault := r.(interface{ Addr() uintptr }); !fault || releaseDebug || !inRAM(f.Addr()) {
 			panic(r)
 		}
 		*ok = false
 	}
+}
+
+// copyGuarded copies src to dst, which is in ram. It returns false if the
+// host has no memory at dst.
+func copyGuarded(dst, src []byte) (ok bool) {
+	ok = true
+	defer catchFault(&ok)
+	copy(dst, src)
+	return
 }
 
 // copyOut writes src to the memory of the program at va.
@@ -600,6 +611,7 @@ func (t *gthread) uiov(va, n uint64, write bool) (iov []iovec, ok bool) {
 // va. ok is false if the program does not have the first byte.
 func (t *gthread) uiovs(va, n uint64, write bool) (iov []iovec, ok bool) {
 	iov = t.iov[:0]
+	n = min(n, maxGuestIOV)
 	for i := uint64(0); i < n && len(iov) < maxIOV; i++ {
 		var b [16]byte
 		if !copyIn(va+i*16, b[:]) {
@@ -624,6 +636,13 @@ func (t *gthread) uiovs(va, n uint64, write bool) (iov []iovec, ok bool) {
 // mmap and others.
 
 const (
+	// maxGuestIOV is the largest number of I/O vectors of the program
+	// that one system call reads.
+	maxGuestIOV = 1024
+
+	// maxVMAs is the largest number of areas.
+	maxVMAs = 65530
+
 	lMapShared         = 0x01
 	lMapFixed          = 0x10
 	lMapAnonymous      = 0x20
@@ -680,6 +699,12 @@ func doMmap(t *gthread, addr, length uint64, prot, flags, fd int, off uint64) in
 		if addr&pageMask != 0 {
 			return lEINVAL
 		}
+	}
+	mmMu.Lock()
+	full := len(vmas) >= maxVMAs
+	mmMu.Unlock()
+	if full {
+		return lENOMEM
 	}
 	var file *memfile
 	host := -1
@@ -748,8 +773,18 @@ func doMmap(t *gthread, addr, length uint64, prot, flags, fd int, off uint64) in
 	}
 	mmMu.Unlock()
 	if ret > 0 && host >= 0 && !sharedHost {
-		// A private mapping of a host file: a copy of the content.
+		// A private mapping of a host file: a copy of the content. The
+		// host reads into memory of this process, not into a page that
+		// the page tables of the program give: that page can be a
+		// mapping of the same file.
+		var buf [pageSize]byte
 		for o := uint64(0); o < length; o += pageSize {
+			hostfileMu.RLock()
+			n := hostPread(host, buf[:], int64(off+o))
+			hostfileMu.RUnlock()
+			if n <= 0 {
+				break
+			}
 			mmMu.Lock()
 			pte := pteGet(addr+o, true)
 			if *pte == 0 {
@@ -757,7 +792,7 @@ func doMmap(t *gthread, addr, length uint64, prot, flags, fd int, off uint64) in
 			}
 			p := pageBytes(*pte & pteAddr)
 			mmMu.Unlock()
-			if p == nil || hostPread(host, p, int64(off+o)) <= 0 {
+			if p == nil || !copyGuarded(p, buf[:n]) {
 				break
 			}
 		}
@@ -816,6 +851,9 @@ func doMprotect(t *gthread, addr, length uint64, prot int) int64 {
 	defer mmMu.Unlock()
 	if rangeSealed(addr, end) {
 		return lEPERM
+	}
+	if len(vmas) >= maxVMAs {
+		return lENOMEM
 	}
 	vmaSplit(addr)
 	vmaSplit(end)

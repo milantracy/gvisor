@@ -72,6 +72,9 @@ func (b *Batch) SetReg(r Reg, val uint64) {
 // SetValue changes the value of the write operation at index i, which
 // SetReg or SetSysReg added, to val.
 func (b *Batch) SetValue(i int, val uint64) {
+	if b.ops[i].p != nil {
+		panic("hvf: SetValue on an operation that is not a write")
+	}
 	b.ops[i].a2 = uintptr(val)
 }
 

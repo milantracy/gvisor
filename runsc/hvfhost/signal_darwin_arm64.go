@@ -153,6 +153,18 @@ func (t *gthread) interruptedState() (st intrState, pc, cpsr uint64) {
 	return intrInject, 0, 0
 }
 
+// guestPstate returns the value for the CPSR of a vCPU from v, a value that
+// the program gives: the flags, the interrupt masks and the other bits
+// that the program can have, at EL0 or EL1 and AArch64.
+func guestPstate(v uint64) uint64 {
+	const keep = 0xf<<28 | 0xf<<22 | 1<<12 | 3<<10 | 0xf<<6
+	mode := v & 0xf
+	if mode != 0 && mode != 4 && mode != pstateEL1h&0xf {
+		mode = pstateEL1h & 0xf
+	}
+	return v&keep | mode
+}
+
 // deliver starts the handler of sig in thread t. pc and cpsr are the state
 // to return to. It returns false if the signal has no handler and is
 // ignored.
@@ -228,7 +240,7 @@ func (t *gthread) deliver(sig, code int, addr, pc, cpsr uint64, sync bool) bool 
 	b.SetReg(hvf.RegLR, lr)
 	b.SetSysReg(hvf.SysRegSPEL1, frame)
 	b.SetReg(hvf.RegPC, act.handler)
-	b.SetReg(hvf.RegCPSR, cpsr)
+	b.SetReg(hvf.RegCPSR, guestPstate(cpsr))
 	must(b.Do())
 	b.Reset()
 	if sync {
