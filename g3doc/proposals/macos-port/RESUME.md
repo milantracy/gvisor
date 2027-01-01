@@ -410,9 +410,9 @@ the user can do it).
 
 | # | Step | Why | Needs | Status |
 |---|---|---|---|---|
-| 1 | Linux unit tests (`make unit-tests`) and a sample of the Linux system call tests on `systrap`, arm64, in Docker | The RFC says that Linux behavior does not change. Only a build shows it now. | Docker, 21.8 GiB free on 2027-01-01. The user must say "start". | todo |
-| 2 | Security review of `runsc/hvfhost` and `pkg/hvf`, the `_unsafe.go` files first | Layer 3 of the security model is "not reviewed". | Nothing | todo |
-| 3 | Limit the XNU system calls of the host program, if a Seatbelt profile can do that | Layer 4 is "weaker": all of XNU is available to the host program. | Step 2 first | todo |
+| 1 | Linux unit tests (`make unit-tests`) and the Linux system call tests on `systrap` | The RFC says that Linux behavior does not change. | The Linux machine `jing@dev` (amd64, KVM, Docker) | doing: unit tests done 2027-01-01 (see below); the `systrap` system call tests run on `jing@dev` |
+| 2 | Security review of `runsc/hvfhost` and `pkg/hvf`, the `_unsafe.go` files first | Layer 3 of the security model was "not reviewed". | Nothing | done 2027-01-01, by three AI reviewers (see below). A review by a security engineer is not done. |
+| 3 | Limit the XNU system calls of the host program | Layer 4: all of XNU was available to the host program. | Step 2 | done 2027-01-01: allow-list in `runsc/hvfhost/calls_darwin_arm64.go`. Not done: limits on arguments. |
 | 4 | Run more of the system call test binaries on `hvf` (60 of 254 run now) and repair `EpollTest.WatchOpenRandomDevice` (`epoll` for file types that `kqueue` does not take) | Compatibility data for the RFC | Nothing | todo |
 | 5 | Resource limits: a memory limit for one sandbox, and give back ranges under 1 MiB after a time | Layer 7 is "weaker": there are no limits. | Nothing | todo |
 | 6 | Benchmark against KVM on Linux arm64 | The RFC compares the design with KVM and has no KVM numbers. | A Linux arm64 machine with KVM | blocked: no machine |
@@ -424,6 +424,54 @@ the user can do it).
 
 Done: the user started the Mac again on 2027-01-01, and the six stuck
 processes are gone.
+
+Results of 2027-01-01 (`macos-port/hvf` at `dcbbd52308`):
+
+-   Unit tests (`make unit-tests`), branch against its merge base with
+    master (`5b39b1a8d9`). Linux amd64 on `jing@dev`: branch 387 of 397
+    targets pass, base 383 of 393; the same 10 targets fail on the two.
+    Linux arm64 in Docker on the Mac: branch 388 of 396 pass; the 8
+    targets that fail also fail on the base, with the same test names.
+    The branch has 4 more targets, and they pass.
+-   Security review by three AI reviewers (memory and `unsafe` code;
+    system calls and file descriptors; threads, start and Seatbelt). No
+    memory error found. Repaired in `dcbbd52308` and `bd1eb7e4fe`: the
+    profile is applied before the first vCPU runs and a failure stops
+    the program; allow-list of 66 system calls, 12 Mach traps and 1 MIG
+    routine; `HVF_FDS`; `isRegular` with an unknown type; the private
+    file `mmap` copy; PSTATE mask; thread IDs; limits on areas and I/O
+    vectors; `MSG_PEEK`; `catchFault`; the egress filter and the
+    environment of the network proxy.
+-   Findings that are not repaired:
+    -   The guest can make the host program stop or wait: `guestFlush`
+        runs guest code with `mmMu`; a page table walk over a large
+        range; the futex wait loop; a stale `nonblock` flag after
+        `SCM_RIGHTS` makes a raw call that waits.
+    -   Memory of the host program that the guest controls: the page
+        list of a memory file (16 MiB for each file), and pages of a
+        memory file are not given back at close. Part of step 5.
+    -   An `fcntl` command that is not known returns 0.
+    -   `lseek` gives `whence` to the host with no translation
+        (`SEEK_DATA` and `SEEK_HOLE` have other numbers on macOS).
+    -   No limit on host file descriptors (`setrlimit`).
+-   Findings that are not correct or are the design: "the proxy can
+    connect to the LAN address of the Mac" (tested: Seatbelt denies it);
+    terminal `ioctl` calls on the terminal that the user gives to the
+    container (the same on Linux).
+-   How the list of calls was made: the profile with
+    `(allow (with report) syscall-unix)` and the same for `syscall-mach`
+    and `syscall-mig`, the full test set, then
+    `/usr/bin/log show --predicate 'sender == "Sandbox" AND eventMessage
+    CONTAINS "gvisor_hvf_host"'`. No `sudo`. A call that is not in the
+    list gives "deny(1) syscall-unix N" in the same log. XNU asks
+    Seatbelt only about some system calls; `ioctl`, `close`, `openat`,
+    `kill` and others cannot be in a filter.
+-   The Mac sleeps with the lid closed (awake for 45 s each 16 minutes),
+    also on AC power, and tests in the background stop. This made two
+    false failures (`ppoll_test`, `vfork_test`). Start long test runs
+    with `caffeinate -is`, and read `pmset -g log` if a run is slow.
+-   `hvffuzz/run.py` has no `sandbox-exec` now. `hvf_test` of the
+    platform runs as `gvisor_hvf_host hvf_test -test.v`.
 
 Lazy FP state is not necessary: the EL1 stub saves and restores the FP
 state in the state page.
