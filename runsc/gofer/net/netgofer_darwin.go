@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
+	egressfilter "gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
 )
 
 // DefaultMTU is the MTU assumed for a network link when none is otherwise
@@ -93,7 +94,11 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 	if err != nil {
 		return util.Errorf("invalid --prefix-len %d: %v", n.prefixLen, err)
 	}
-	p := &proxy{sandboxPrefix: prefix}
+	egress, err := egressfilter.New(egressfilter.Options{})
+	if err != nil {
+		return util.Errorf("making the egress filter: %v", err)
+	}
+	p := &proxy{sandboxPrefix: prefix, egress: egress}
 	if p.dns, err = hostDNSServer("/etc/resolv.conf"); err != nil {
 		log.Warningf("No host DNS server, DNS in the sandbox does not work: %v", err)
 	}

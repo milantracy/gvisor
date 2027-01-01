@@ -38,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
+	egressfilter "gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
 )
 
 // The darwin netgofer does the job of the host kernel for runsc: it receives
@@ -107,6 +108,11 @@ type proxy struct {
 
 	// sandboxPrefix is the sandbox network.
 	sandboxPrefix netip.Prefix
+
+	// egress refuses the destinations that are the host: loopback, the
+	// addresses of the network interfaces, link-local, multicast and
+	// broadcast addresses.
+	egress *egressfilter.Filter
 }
 
 // errRefused is the error for a destination that the proxy refuses.
@@ -125,7 +131,7 @@ func (p *proxy) hostAddr(id stack.TransportEndpointID) (netip.AddrPort, error) {
 		}
 		return netip.AddrPortFrom(p.dns, 53), nil
 	}
-	if dst.IsLoopback() || dst.IsUnspecified() || p.sandboxPrefix.Contains(dst) {
+	if p.sandboxPrefix.Contains(dst) || !p.egress.Allows(dst, id.Local.Port()) {
 		return netip.AddrPort{}, errRefused
 	}
 	return netip.AddrPortFrom(dst, id.Local.Port()), nil

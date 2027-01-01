@@ -166,7 +166,8 @@ func startNetworkProxy(conf *config.Config, pid int, link *os.File) error {
 	cmd := exec.Command(path, args...)
 	cmd.Args[0] = "runsc-netgofer"
 	cmd.ExtraFiles = []*os.File{link}
-	cmd.Env = os.Environ()
+	// The proxy needs no variable of the environment of this process.
+	cmd.Env = []string{}
 	// The proxy logs to the debug log; its stderr shows startup errors.
 	cmd.Stderr = os.Stderr
 	// Detach from this session: the proxy outlives `runsc start`.

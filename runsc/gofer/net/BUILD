@@ -42,6 +42,7 @@ exempt_go_library(
             "//pkg/buffer",
             "//pkg/seatbelt",
             "//pkg/tcpip/link/channel",
+            "//runsc/gofer/net/egressfilter",
         ],
         linux = [
             "//pkg/tcpip/link/fdbased",
