@@ -402,24 +402,28 @@ Checks for the RFC (gvisor/gvisor#19116, filed by the user on 2026-12-31;
 -   `make -pn` in a worktree starts its Docker build container and makes
     its cache volume. Do not use it to read Makefile variables.
 
-Next steps (all on `macos-port/hvf`):
+Next steps (code on `macos-port/hvf`). Keep this table current: change
+the status when a step starts or ends, and add the date when it is done.
 
-1.  Review the host program, the `_unsafe.go` files first. Limit its
-    XNU system calls if a Seatbelt profile can do that.
-2.  `epoll` for file types that `kqueue` does not take.
-3.  Run more of the system call test binaries (254 in all).
-4.  Lint, the unit tests of upstream, and a line-by-line review of the
-    merged `runsc` files.
-5.  Memory: give back ranges under 1 MiB after a time, and a limit for
-    the memory of one sandbox.
-6.  Split the branch into PRs for upstream review, with adversarial
-    review: the per-OS splits that do not change Linux behavior first.
-    Not started; the user wants PRs later.
-7.  A darwin containerd shim, if `docker`-like use is wanted.
+Status: `todo`, `doing`, `done`, `blocked` (give the cause), `user` (only
+the user can do it).
 
-Items for the user: report the macOS file write problem to Apple
-(reproducer: `tools/hvf-probe/filewrite-hang.c` on `macos-port/probe`),
-and start the Mac again to remove the six processes.
+| # | Step | Why | Needs | Status |
+|---|---|---|---|---|
+| 1 | Linux unit tests (`make unit-tests`) and a sample of the Linux system call tests on `systrap`, arm64, in Docker | The RFC says that Linux behavior does not change. Only a build shows it now. | Docker, 21.8 GiB free on 2027-01-01. The user must say "start". | todo |
+| 2 | Security review of `runsc/hvfhost` and `pkg/hvf`, the `_unsafe.go` files first | Layer 3 of the security model is "not reviewed". | Nothing | todo |
+| 3 | Limit the XNU system calls of the host program, if a Seatbelt profile can do that | Layer 4 is "weaker": all of XNU is available to the host program. | Step 2 first | todo |
+| 4 | Run more of the system call test binaries on `hvf` (60 of 254 run now) and repair `EpollTest.WatchOpenRandomDevice` (`epoll` for file types that `kqueue` does not take) | Compatibility data for the RFC | Nothing | todo |
+| 5 | Resource limits: a memory limit for one sandbox, and give back ranges under 1 MiB after a time | Layer 7 is "weaker": there are no limits. | Nothing | todo |
+| 6 | Benchmark against KVM on Linux arm64 | The RFC compares the design with KVM and has no KVM numbers. | A Linux arm64 machine with KVM | blocked: no machine |
+| 7 | `clang-format` lint, and a line-by-line review of the merged `runsc` files | `make lint-cc` must pass for PRs. It does not run on the Mac. | Docker | todo |
+| 8 | Split the branch into PRs with adversarial review: the per-OS splits that do not change Linux behavior first | Plan to merge in the RFC | Steps 1 and 2, and the user's word | blocked: the user wants PRs later |
+| 9 | A darwin containerd shim | Docker and containerd cannot call this `runsc`. | A decision that it is wanted | todo |
+| 10 | Report the macOS file write problem to Apple (reproducer: `tools/hvf-probe/filewrite-hang.c` on `macos-port/probe`) | The process cannot end until the Mac starts again. | An Apple account | user |
+| 11 | Examine `runsc wait` after `kill`: status 128, not 137, when `wait` starts after `kill` | Possible lifecycle defect | Nothing | todo |
+
+Done: the user started the Mac again on 2027-01-01, and the six stuck
+processes are gone.
 
 Lazy FP state is not necessary: the EL1 stub saves and restores the FP
 state in the state page.
