@@ -33,7 +33,7 @@ func eventIO(f *file, va uint64, wr bool) int64 {
 		v := le.Uint64(b[:])
 		ev.mu.Lock()
 		if ev.count == 0 && v != 0 {
-			hostWrite(ev.wr, byte1)
+			hostWriteNow(ev.wr, byte1)
 		}
 		ev.count += v
 		ev.mu.Unlock()
@@ -44,7 +44,7 @@ func eventIO(f *file, va uint64, wr bool) int64 {
 		v := ev.count
 		if v != 0 {
 			ev.count = 0
-			hostRead(ev.rd, byte1)
+			hostReadNow(ev.rd, byte1)
 		}
 		ev.mu.Unlock()
 		if v != 0 {
@@ -77,7 +77,7 @@ func doEventfd(init, flags uint64) int64 {
 	f := newFile(fdEvent, -1)
 	f.ev = &evobj{rd: p[0], wr: p[1], count: init}
 	if init != 0 {
-		hostWrite(p[1], []byte{0})
+		hostWriteNow(p[1], []byte{0})
 	}
 	f.nonblock.Store(flags&lONonblock != 0)
 	return fdInstall(f, 0)

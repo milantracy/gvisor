@@ -20,7 +20,8 @@ import (
 	"unsafe"
 )
 
-// batchOp is one call fn(a0, a1, a2|p) that batchShim makes. Exactly one of
+// batchOp is one call fn(a0, a1, a2|p) that batchShim makes. A function
+// with less than three parameters ignores the others. Exactly one of
 // a2 and p is not zero; p holds the pointer arguments so that the garbage
 // collector sees them.
 type batchOp struct {
@@ -31,9 +32,10 @@ type batchOp struct {
 	p  unsafe.Pointer
 }
 
-// Batch is a list of register reads and writes on one vCPU. Do makes all of
-// them with one call out of Go. Each call out of Go costs more than the
-// Hypervisor.framework register access that it makes.
+// Batch is a list of operations on one vCPU: register reads, register
+// writes and runs. Do and DoBlocking make all of them with one call out of
+// Go. Each call out of Go costs more than the Hypervisor.framework register
+// access that it makes.
 //
 // The values that read operations store are valid after Do returns. Pointers
 // given to Batch methods must stay valid until Do returns.
@@ -65,6 +67,18 @@ func (b *Batch) add(fn, a1, a2 uintptr, p unsafe.Pointer) {
 // SetReg adds a write of val to r.
 func (b *Batch) SetReg(r Reg, val uint64) {
 	b.add(libc_hv_vcpu_set_reg_trampoline_addr, uintptr(r), uintptr(val), nil)
+}
+
+// SetValue changes the value of the write operation at index i, which
+// SetReg or SetSysReg added, to val.
+func (b *Batch) SetValue(i int, val uint64) {
+	b.ops[i].a2 = uintptr(val)
+}
+
+// Run adds a run of the vCPU, as VCPU.Run does. A batch that has a run
+// needs DoBlocking.
+func (b *Batch) Run() {
+	b.add(libc_hv_vcpu_run_trampoline_addr, 0, 0, nil)
 }
 
 // Reg adds a read of r into dst.
@@ -100,6 +114,16 @@ func (b *Batch) Do() error {
 		return nil
 	}
 	r, _, _ := syscall_rawSyscall(batchShimAddr, uintptr(unsafe.Pointer(&b.ops[0])), uintptr(len(b.ops)), 0)
+	return result(r)
+}
+
+// DoBlocking is Do for a batch with a run. The Go scheduler can use the
+// processor of the calling goroutine for other goroutines during the call.
+func (b *Batch) DoBlocking() error {
+	if len(b.ops) == 0 {
+		return nil
+	}
+	r, _, _ := syscall_syscall(batchShimAddr, uintptr(unsafe.Pointer(&b.ops[0])), uintptr(len(b.ops)), 0)
 	return result(r)
 }
 

@@ -22,13 +22,16 @@ import (
 
 // Sockets. The program has Unix domain sockets only.
 
-// setFDFlags sets the flags of a new host socket from the Linux flags of
-// the system call that made it.
-func setFDFlags(host int, lFlags uint64) {
+// newSocket returns the file of a new host socket, with the flags of the
+// host set from the Linux flags of the system call that made it.
+func newSocket(host int, lFlags uint64) *file {
+	f := newFile(fdHost, host)
 	if lFlags&lONonblock != 0 {
 		unix.SetNonblock(host, true)
+		f.nonblock.Store(true)
 	}
 	unix.CloseOnExec(host)
+	return f
 }
 
 // sockaddrIn makes a host address from a Linux address. Only AF_UNIX with
@@ -177,14 +180,14 @@ func (t *gthread) doMsg(send bool, fd int, msgp, lFlags uint64) int64 {
 			le.PutUint32(ctl[8:], unix.SCM_RIGHTS)
 			hctl = ctl[:hCmsghdrLen+n*4]
 		}
-		r, _, _ := hostMsg(true, f.host, iov, hctl, msgFlagsIn(lFlags))
+		r, _, _ := hostMsg(true, f.host, iov, hctl, msgFlagsIn(lFlags), lFlags&lMsgDontwait != 0 || f.nonblock.Load())
 		return r
 	}
 	var hctl []byte
 	if control != 0 && controllen > 0 {
 		hctl = ctl
 	}
-	r, hlen, hflags := hostMsg(false, f.host, iov, hctl, msgFlagsIn(lFlags))
+	r, hlen, hflags := hostMsg(false, f.host, iov, hctl, msgFlagsIn(lFlags), lFlags&lMsgDontwait != 0 || f.nonblock.Load())
 	if r < 0 {
 		return r
 	}
@@ -278,8 +281,7 @@ func (t *gthread) doSocketCall(nr uint64, a *[6]uint64) int64 {
 		if err != nil {
 			return errOf(err)
 		}
-		setFDFlags(s, a[1])
-		return fdInstall(newFile(fdHost, s), 0)
+		return fdInstall(newSocket(s, a[1]), 0)
 	case sysSocketpair:
 		if a[0] != unix.AF_UNIX {
 			return lEAFNOSUPPORT
@@ -290,8 +292,7 @@ func (t *gthread) doSocketCall(nr uint64, a *[6]uint64) int64 {
 		}
 		var g [8]byte
 		for i, s := range sv {
-			setFDFlags(s, a[1])
-			le.PutUint32(g[i*4:], uint32(fdInstall(newFile(fdHost, s), 0)))
+			le.PutUint32(g[i*4:], uint32(fdInstall(newSocket(s, a[1]), 0)))
 		}
 		if !copyOut(a[3], g[:]) {
 			for i := range sv {
@@ -343,12 +344,11 @@ func (t *gthread) doSocketCall(nr uint64, a *[6]uint64) int64 {
 		if nr == sysAccept4 {
 			flags = a[3]
 		}
-		setFDFlags(int(s), flags)
 		if !sockaddrOut(a[1], a[2]) {
 			unix.Close(int(s))
 			return lEFAULT
 		}
-		return fdInstall(newFile(fdHost, int(s)), 0)
+		return fdInstall(newSocket(int(s), flags), 0)
 	case sysGetsockname, sysGetpeername:
 		if !sockaddrOut(a[1], a[2]) {
 			return lEFAULT
@@ -363,7 +363,7 @@ func (t *gthread) doSocketCall(nr uint64, a *[6]uint64) int64 {
 		if len(iov) == 0 {
 			return 0
 		}
-		r, _, _ := hostMsg(send, host, iov, nil, msgFlagsIn(a[3]))
+		r, _, _ := hostMsg(send, host, iov, nil, msgFlagsIn(a[3]), a[3]&lMsgDontwait != 0)
 		return r
 	case sysSendmsg, sysRecvmsg:
 		return t.doMsg(nr == sysSendmsg, int(int32(a[0])), a[1], a[2])

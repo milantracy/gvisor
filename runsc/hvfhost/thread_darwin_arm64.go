@@ -61,11 +61,12 @@ type gthread struct {
 	futexWoken atomic.Bool
 
 	// The state of the system call in progress: ESR_EL1, X8 and X0 to X5.
-	// sysBatch reads them.
+	// runBatch runs the vCPU and then reads them. retBatch sets X0 first.
 	esr1     uint64
 	nr       uint64
 	args     [6]uint64
-	sysBatch *hvf.Batch
+	runBatch *hvf.Batch
+	retBatch *hvf.Batch
 
 	// Buffers for system calls.
 	batch   *hvf.Batch
@@ -232,11 +233,18 @@ func (t *gthread) run() {
 	t.pthread = pthreadSelf()
 	t.batch = v.NewBatch()
 	t.vcpuSetup()
-	t.sysBatch = v.NewBatch()
-	t.sysBatch.SysReg(hvf.SysRegESREL1, &t.esr1)
-	t.sysBatch.Reg(hvf.RegX0+8, &t.nr)
-	for i := range t.args {
-		t.sysBatch.Reg(hvf.RegX0+hvf.Reg(i), &t.args[i])
+	// One call out of Go does a full turn: it gives the result of the last
+	// system call, runs the vCPU, and reads the next system call. The
+	// values that it reads have a function only after an exit for HVC.
+	t.runBatch, t.retBatch = v.NewBatch(), v.NewBatch()
+	t.retBatch.SetReg(hvf.RegX0, 0)
+	for _, b := range [...]*hvf.Batch{t.runBatch, t.retBatch} {
+		b.Run()
+		b.SysReg(hvf.SysRegESREL1, &t.esr1)
+		b.Reg(hvf.RegX0+8, &t.nr)
+		for i := range t.args {
+			b.Reg(hvf.RegX0+hvf.Reg(i), &t.args[i])
+		}
 	}
 	threadsMu.Lock()
 	if t.tid < maxThreads {
@@ -246,11 +254,26 @@ func (t *gthread) run() {
 
 	ex := v.Exit()
 	unknownExits := 0
+	// ret is the result of a system call that X0 does not have yet, if
+	// haveRet is true.
+	var ret uint64
+	haveRet := false
 	for {
 		if t.pending.Load() != 0 {
+			// The frame of a signal has the result of the system call.
+			if haveRet {
+				t.setReg(hvf.RegX0, ret)
+				haveRet = false
+			}
 			t.deliverPending()
 		}
-		must(v.Run())
+		if haveRet {
+			t.retBatch.SetValue(0, ret)
+			must(t.retBatch.DoBlocking())
+			haveRet = false
+		} else {
+			must(t.runBatch.DoBlocking())
+		}
 		exitsTotal.Add(1)
 		if t.irq {
 			must(v.SetPendingInterrupt(hvf.InterruptIRQ, false))
@@ -285,7 +308,6 @@ func (t *gthread) run() {
 		if ec != hvf.ECHVC64 || esr&0xffff != hvcSync {
 			t.unexpectedExit()
 		}
-		must(t.sysBatch.Do())
 		switch ec1 := t.esr1 >> 26 & 0x3f; ec1 {
 		case 0x15: // SVC: a system call.
 		case 0x25, 0x21:
@@ -334,13 +356,14 @@ func (t *gthread) run() {
 			t.sigreturn()
 			continue
 		}
-		ret := t.doSyscall(nr, &t.args)
+		r := t.doSyscall(nr, &t.args)
 		if trace != nil {
 			a := &t.args
-			tracef("[%d] syscall %d(%#x, %#x, %#x, %#x, %#x, %#x) = %d\n", t.tid, nr, a[0], a[1], a[2], a[3], a[4], a[5], ret)
+			tracef("[%d] syscall %d(%#x, %#x, %#x, %#x, %#x, %#x) = %d\n", t.tid, nr, a[0], a[1], a[2], a[3], a[4], a[5], r)
 		}
-		t.setReg(hvf.RegX0, uint64(ret))
-		// The vCPU continues at the ERET after the HVC.
+		// The next run gives the result. The vCPU continues at the ERET
+		// after the HVC.
+		ret, haveRet = uint64(r), true
 	}
 }
 

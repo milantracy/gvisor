@@ -92,7 +92,7 @@ func (t *gthread) doVec(nr uint64, a *[6]uint64) int64 {
 		if len(iov) == 0 {
 			return 0
 		}
-		return hostVec(f.host, iov, off, wr)
+		return hostVec(f.host, iov, off, wr, f.nonblock.Load())
 	}
 	total := int64(0)
 	for i := uint64(0); i < a[2]; i++ {

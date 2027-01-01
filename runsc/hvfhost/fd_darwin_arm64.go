@@ -400,7 +400,7 @@ func (t *gthread) regularIO(host int, vec [][2]uint64, off int64, wr bool) int64
 
 // hostIO reads or writes [va, va+n) on a host file that is not a regular
 // file. off < 0: at the file position.
-func (t *gthread) hostIO(host int, va, n uint64, off int64, write bool) int64 {
+func (t *gthread) hostIO(host int, va, n uint64, off int64, write, now bool) int64 {
 	if n == 0 {
 		return 0
 	}
@@ -409,7 +409,7 @@ func (t *gthread) hostIO(host int, va, n uint64, off int64, write bool) int64 {
 	if !ok {
 		return lEFAULT
 	}
-	return hostVec(host, iov, off, write)
+	return hostVec(host, iov, off, write, now)
 }
 
 // doRW does read, write, pread64 and pwrite64.
@@ -427,7 +427,7 @@ func (t *gthread) doRW(f *file, va, n uint64, at bool, off uint64, write bool) i
 			t.vec[0] = [2]uint64{va, n}
 			return t.regularIO(f.host, t.vec[:1], hoff, write)
 		}
-		return t.hostIO(f.host, va, n, hoff, write)
+		return t.hostIO(f.host, va, n, hoff, write, f.nonblock.Load())
 	case fdEvent:
 		return eventIO(f, va, write)
 	case fdMemfd:

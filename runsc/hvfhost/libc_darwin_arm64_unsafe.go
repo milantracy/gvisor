@@ -86,6 +86,17 @@ type hostMsghdr struct {
 // call, as package unsafe requires: the object stays in its place until the
 // call returns.
 
+// hostReadNow is hostRead for a file descriptor that is not blocking. The
+// Go scheduler gets no notice of the call, which makes the call faster.
+func hostReadNow(fd int, p []byte) int64 {
+	return result2(syscall_rawSyscall(libc_read_trampoline_addr, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p))))
+}
+
+// hostWriteNow is hostWrite for a file descriptor that is not blocking.
+func hostWriteNow(fd int, p []byte) int64 {
+	return result2(syscall_rawSyscall(libc_write_trampoline_addr, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p))))
+}
+
 func hostRead(fd int, p []byte) int64 {
 	return result2(syscall_syscall(libc_read_trampoline_addr, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p))))
 }
@@ -107,13 +118,17 @@ func result2(r, _ uintptr, e syscall.Errno) int64 {
 }
 
 // hostVec does readv, writev, preadv or pwritev. off < 0: at the file
-// position.
-func hostVec(fd int, iov []iovec, off int64, write bool) int64 {
+// position. now: the call cannot wait (the file descriptor is not
+// blocking), so the Go scheduler gets no notice of it.
+func hostVec(fd int, iov []iovec, off int64, write, now bool) int64 {
 	p := unsafe.Pointer(unsafe.SliceData(iov))
 	if off < 0 {
 		fn := libc_readv_trampoline_addr
 		if write {
 			fn = libc_writev_trampoline_addr
+		}
+		if now {
+			return result2(syscall_rawSyscall(fn, uintptr(fd), uintptr(p), uintptr(len(iov))))
 		}
 		return result2(syscall_syscall(fn, uintptr(fd), uintptr(p), uintptr(len(iov))))
 	}
@@ -130,7 +145,9 @@ func hostVec(fd int, iov []iovec, off int64, write bool) int64 {
 //
 // iov and control are not on a stack: the message header has their
 // addresses as integers.
-func hostMsg(send bool, fd int, iov []iovec, control []byte, flags int) (int64, uint32, int32) {
+//
+// now: the call cannot wait, so the Go scheduler gets no notice of it.
+func hostMsg(send bool, fd int, iov []iovec, control []byte, flags int, now bool) (int64, uint32, int32) {
 	h := hostMsghdr{
 		iov:        uintptr(unsafe.Pointer(unsafe.SliceData(iov))),
 		iovlen:     int32(len(iov)),
@@ -141,7 +158,11 @@ func hostMsg(send bool, fd int, iov []iovec, control []byte, flags int) (int64, 
 	if send {
 		fn = libc_sendmsg_trampoline_addr
 	}
-	r := result2(syscall_syscall(fn, uintptr(fd), uintptr(unsafe.Pointer(&h)), uintptr(flags)))
+	call := syscall_syscall
+	if now {
+		call = syscall_rawSyscall
+	}
+	r := result2(call(fn, uintptr(fd), uintptr(unsafe.Pointer(&h)), uintptr(flags)))
 	return r, h.controllen, h.flags
 }
 
