@@ -406,18 +406,19 @@ Next steps (code on `macos-port/hvf`). Keep this table current: change
 the status when a step starts or ends, and add the date when it is done.
 
 Status: `todo`, `doing`, `done`, `blocked` (give the cause), `user` (only
-the user can do it).
+the user can do it). Last update: 2027-01-01. Done: 1, 2, 3. Open: 4, 5,
+7, 9, 11. Blocked: 6, 8. For the user: 10.
 
 | # | Step | Why | Needs | Status |
 |---|---|---|---|---|
-| 1 | Linux unit tests (`make unit-tests`) and the Linux system call tests on `systrap` | The RFC says that Linux behavior does not change. | The Linux machine `jing@dev` (amd64, KVM, Docker) | done 2027-01-01: unit tests (see below), and the `systrap` system call tests on `jing@dev` (amd64): 1861 of 1861 targets pass on the branch (`dcbbd52308`) and on the base. The run needs `kernel.apparmor_restrict_unprivileged_userns=0` on that machine. Not run: arm64 system call tests, other platforms. |
+| 1 | Linux unit tests (`make unit-tests`) and the Linux system call tests on `systrap` | The RFC says that Linux behavior does not change. | Nothing more | done 2027-01-01: unit tests (see below), and the `systrap` system call tests on `jing@dev` (amd64): 1861 of 1861 targets pass on the branch (`dcbbd52308`) and on the base. Not run: system call tests on arm64, and on the KVM platform. |
 | 2 | Security review of `runsc/hvfhost` and `pkg/hvf`, the `_unsafe.go` files first | Layer 3 of the security model was "not reviewed". | Nothing | done 2027-01-01, by three AI reviewers (see below). A review by a security engineer is not done. |
 | 3 | Limit the XNU system calls of the host program | Layer 4: all of XNU was available to the host program. | Step 2 | done 2027-01-01: allow-list in `runsc/hvfhost/calls_darwin_arm64.go`. Not done: limits on arguments. |
 | 4 | Run more of the system call test binaries on `hvf` (60 of 254 run now) and repair `EpollTest.WatchOpenRandomDevice` (`epoll` for file types that `kqueue` does not take) | Compatibility data for the RFC | Nothing | todo |
 | 5 | Resource limits: a memory limit for one sandbox, and give back ranges under 1 MiB after a time | Layer 7 is "weaker": there are no limits. | Nothing | todo |
-| 6 | Benchmark against KVM on Linux arm64 | The RFC compares the design with KVM and has no KVM numbers. | A Linux arm64 machine with KVM | blocked: no machine |
-| 7 | `clang-format` lint, and a line-by-line review of the merged `runsc` files | `make lint-cc` must pass for PRs. It does not run on the Mac. | Docker | todo |
-| 8 | Split the branch into PRs with adversarial review: the per-OS splits that do not change Linux behavior first | Plan to merge in the RFC | Steps 1 and 2, and the user's word | blocked: the user wants PRs later |
+| 6 | Benchmark against KVM on Linux arm64 | The RFC compares the design with KVM and has no KVM numbers. | A Linux arm64 machine with KVM | blocked: no machine (`jing@dev` is amd64) |
+| 7 | `clang-format` lint, and a line-by-line review of the merged `runsc` files | `make lint-cc` must pass for PRs. It does not run on the Mac. | Docker, on the Mac or on `jing@dev` | todo |
+| 8 | Split the branch into PRs with adversarial review: the per-OS splits that do not change Linux behavior first | Plan to merge in the RFC | The user's word (steps 1 and 2 are done) | blocked: the user wants PRs later |
 | 9 | A darwin containerd shim | Docker and containerd cannot call this `runsc`. | A decision that it is wanted | todo |
 | 10 | Report the macOS file write problem to Apple (reproducer: `tools/hvf-probe/filewrite-hang.c` on `macos-port/probe`) | The process cannot end until the Mac starts again. | An Apple account | user |
 | 11 | Examine `runsc wait` after `kill`: status 128, not 137, when `wait` starts after `kill` | Possible lifecycle defect | Nothing | todo |
@@ -433,6 +434,14 @@ Results of 2027-01-01 (`macos-port/hvf` at `dcbbd52308`):
     Linux arm64 in Docker on the Mac: branch 388 of 396 pass; the 8
     targets that fail also fail on the base, with the same test names.
     The branch has 4 more targets, and they pass.
+-   Linux system call tests (`make syscall-tests
+    OPTIONS="--test_tag_filters=runsc_systrap"`) on `jing@dev`: 1861 of
+    1861 targets pass on the branch and on the base. The run needs
+    `kernel.apparmor_restrict_unprivileged_userns=0` there (`sudo`, and
+    the user must type it in a terminal); with 1, each test stops at
+    "cannot create gofer process: ... operation not permitted". The
+    value is 1 again now. The test checkouts, logs, build containers and
+    Bazel caches on `jing@dev` are removed.
 -   Security review by three AI reviewers (memory and `unsafe` code;
     system calls and file descriptors; threads, start and Seatbelt). No
     memory error found. Repaired in `dcbbd52308` and `bd1eb7e4fe`: the
