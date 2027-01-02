@@ -176,8 +176,9 @@ func (t *gthread) vcpuSetup() {
 		// use the cache instructions (UCI).
 		sctlr = 0x30D00800 | 1<<0 | 1<<2 | 1<<12 | 1<<14 | 1<<15 | 1<<26
 		// TCR_EL1: TTBR0 has 48 bits and TTBR1 has 36 bits. 4 KiB
-		// granules, 36-bit IPA.
-		tcr = 16 | 1<<8 | 1<<10 | 3<<12 | 28<<16 | 1<<24 | 1<<26 | 3<<28 | 2<<30 | 1<<32
+		// granules, 36-bit IPA. As Linux does, the top byte of a TTBR0
+		// address is not a part of the address (TBI0).
+		tcr = 16 | 1<<8 | 1<<10 | 3<<12 | 28<<16 | 1<<24 | 1<<26 | 3<<28 | 2<<30 | 1<<32 | 1<<37
 	)
 	for _, r := range [...]struct {
 		reg hvf.SysReg

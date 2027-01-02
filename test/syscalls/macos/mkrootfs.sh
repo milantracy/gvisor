@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# mkrootfs.sh OUT [LIST]: builds the syscall test binaries that the file
-# LIST names (default: subset.txt) for Linux, in the Docker build container
-# of `make`, and makes OUT/rootfs: the ubuntu:22.04 image with the merged
-# runfiles of the tests in /runfiles.
+# mkrootfs.sh OUT [LIST]: builds syscall test binaries for Linux, in the
+# Docker build container of `make`, and makes OUT/rootfs: the ubuntu:22.04
+# image with the merged runfiles of the tests in /runfiles. LIST is a file
+# with the names of the tests (default: subset.txt), or the word "all" for
+# all tests of test/syscalls/BUILD. OUT/tests.txt gets the names.
 #
 # The tests are dynamically linked against the glibc of the build container
 # (Ubuntu 22.04), so the root filesystem is ubuntu:22.04.
@@ -27,7 +28,14 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "${HERE}/../../.." && pwd)"
 cd "${REPO}"
 
-TESTS=$(tr "\n" " " < "${2:-${HERE}/subset.txt}")
+LIST="${2:-${HERE}/subset.txt}"
+if [[ "${LIST}" == all ]]; then
+  grep -o 'test = "//test/syscalls/linux:[a-z0-9_]*"' test/syscalls/BUILD |
+    sed 's/.*://; s/"//' | sort -u > "${OUT}/tests.txt"
+else
+  cp "${LIST}" "${OUT}/tests.txt"
+fi
+TESTS=$(tr "\n" " " < "${OUT}/tests.txt")
 TARGETS=$(for t in ${TESTS}; do printf "//test/syscalls/linux:%s " "${t}"; done)
 
 # `make build` builds the targets, then fails to print their paths when

@@ -21,7 +21,7 @@ Each test binary runs in one sandbox. If the binary does not finish (crash,
 timeout), each of its cases that did not report a result runs again in its
 own sandbox.
 """
-import json, os, re, subprocess, sys, time, concurrent.futures as cf
+import hashlib, json, os, re, subprocess, sys, time, concurrent.futures as cf
 
 RUNSC, ROOTFS, OUT = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
 TESTS = sys.argv[4:]
@@ -51,11 +51,10 @@ ENV = [
     "TEST_ON_GVISOR=" + PLATFORM,
     "GVISOR_NETWORK=none",
     "GVISOR_RUNTIME=runsc",
-    "IOURING_ENABLED=FALSE",
     "GVISOR_FUSE_TEST=FALSE",
     "GVISOR_SAVE_TEST=FALSE",
     # The same capabilities as the kvm platform.
-    "GVISOR_PLATFORM_SUPPORT=32BIT:FALSE,ALIGNMENT_CHECK:TRUE,INT3:FALSE,MULTIPROCESS:TRUE,VSYSCALL:TRUE",
+    "GVISOR_PLATFORM_SUPPORT=32BIT:FALSE,ALIGNMENT_CHECK:TRUE,INT3:FALSE,MULTIPROCESS:TRUE,VSYSCALL:TRUE,POINTER_AUTH:TRUE",
     "TEST_TMPDIR=/tmp",
     "RUNFILES_DIR=/runfiles",
     "TEST_SRCDIR=/runfiles",
@@ -67,13 +66,28 @@ ENV = [
 HOST_RANDOM = {"epoll_test"}
 
 
+# The tests that test/syscalls/BUILD runs with one_sandbox = False: each
+# case runs in a sandbox of its own. The tests of this group that need
+# files of the host (add_host_uds, add_host_connector, add_host_fifo) are
+# not here: this script does not make those files.
+ONE_CASE = {"cgroup_test", "proc_isolated_test", "ptrace_test", "socket_inet_loopback_isolated_test"}
+
+# The tests that test/syscalls/BUILD runs with iouring = True and with
+# nftables = True.
+IOURING = {"iouring_test"}
+NFTABLES = {"socket_netlink_netfilter_test"}
+
+
 def host_random(args):
     return os.path.basename(args[0]) in HOST_RANDOM
 
 
 def spec(args):
     caps = ALL_CAPS
-    mounts = [{"destination": "/tmp", "type": "tmpfs"}]
+    mounts = [{"destination": "/tmp", "type": "tmpfs"},
+              {"destination": "/sys/fs/cgroup", "type": "cgroup"}]
+    test = os.path.basename(args[0])
+    env = ENV + ["IOURING_ENABLED=" + ("TRUE" if test in IOURING else "FALSE")]
     if host_random(args):
         mounts.append({"destination": "/dev/random", "source": "/dev/random", "type": "bind"})
     return {
@@ -81,7 +95,7 @@ def spec(args):
         "process": {
             "user": {"uid": 0, "gid": 0},
             "args": args,
-            "env": ENV,
+            "env": env,
             "cwd": "/",
             "capabilities": {k: caps for k in ("bounding", "effective", "inheritable", "permitted")},
         },
@@ -100,10 +114,18 @@ def run(name, args, timeout):
     os.makedirs(bundle, exist_ok=True)
     with open(os.path.join(bundle, "config.json"), "w") as f:
         json.dump(spec(args), f)
-    cid = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:200]
+    # The path of the control socket of the sandbox has the ID, and the
+    # path of a socket has a small size limit.
+    cid = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:24] + "-" + hashlib.sha1(name.encode()).hexdigest()[:10]
     # The runsc flags of test/runner that apply on macOS.
     cmd = [RUNSC, "--root=" + ROOT, "--platform=" + PLATFORM, "--network=none", "--allow-suid", "--net-raw",
-           "--allow-packet-socket-write=true", "--watchdog-action=panic"]
+           "--allow-packet-socket-write=true", "--watchdog-action=panic", "--landlock=enabled"]
+    test = os.path.basename(args[0])
+    cmd.append("--in-sandbox-cgroup=" + ("v2" if test.startswith("cgroup2_") else "v1"))
+    if test in IOURING:
+        cmd.append("--iouring")
+    if test in NFTABLES:
+        cmd.append("--TESTONLY-nftables")
     if host_random(args):
         cmd.append("--character-device-policy=passthrough")
     cmd += ["run", "--bundle", bundle, cid]
@@ -139,7 +161,7 @@ def list_cases(t, binpath):
             continue
         if not line.startswith(" "):
             suite = line.split("#")[0].strip()
-        elif suite:
+        elif suite and "DISABLED_" not in suite + line:
             cases.append(suite + line.split("#")[0].strip())
     return cases
 
@@ -150,20 +172,27 @@ def one(t):
     os.makedirs(logdir, exist_ok=True)
     cases = list_cases(t, binpath)
     start = time.time()
-    code, out = run(t, [binpath], BIN_TIMEOUT)
-    open(os.path.join(logdir, t + ".log"), "w").write(out)
-    res = parse(out)
-    note = "exit=%s" % code
+    if t in ONE_CASE:
+        code, out, res, note = 0, "", {}, "one case in each sandbox"
+    else:
+        code, out = run(t, [binpath], BIN_TIMEOUT)
+        open(os.path.join(logdir, t + ".log"), "w").write(out)
+        res = parse(out)
+        note = "exit=%s" % code
     missing = [c for c in cases if c not in res]
     if missing and (code is None or code != 0 or "[  PASSED  ]" not in out):
         # The binary crashed or hung: run each missing case alone.
-        note += " rerun=%d" % len(missing)
+        if t not in ONE_CASE:
+            note += " rerun=%d" % len(missing)
         for c in missing:
             ccode, cout = run(t + "." + c, [binpath, "--gtest_filter=" + c], CASE_TIMEOUT)
             open(os.path.join(logdir, t + "." + c.replace("/", "_") + ".log"), "w").write(cout)
             r = parse(cout).get(c)
             if r is None:
-                r = "timeout" if ccode is None else "crash"
+                # A case can end the process with exit(0) before gtest
+                # prints a result. The exit status 0 is a pass, as it is
+                # for //test/runner.
+                r = "timeout" if ccode is None else "pass" if ccode == 0 else "crash"
             res[c] = r
     for c in cases:
         res.setdefault(c, "missing")
@@ -179,7 +208,7 @@ def main():
             c = {}
             for v in r["cases"].values():
                 c[v] = c.get(v, 0) + 1
-            print("%-28s %5.0fs %-18s %s" % (t, r["secs"], r["note"], c), flush=True)
+            print("%-40s %5.0fs %-18s %s" % (t, r["secs"], r["note"], c), flush=True)
             with open(os.path.join(OUT, "results.json"), "w") as f:
                 json.dump(results, f, indent=1, sort_keys=True)
 

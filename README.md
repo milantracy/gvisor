@@ -177,8 +177,9 @@ numpy and pandas), `node` (with `npm` and Express), `golang`, `nginx`,
 `redis` and `postgres`. Some images need more setup than with Docker: DNS,
 capabilities, a writable root filesystem, and the file owners of the image.
 
-60 of the gVisor system call test binaries (about 3200 test cases) run on
-macOS. One test case fails: `epoll` on a character device of the host.
+All 266 gVisor system call test binaries were tried on macOS, with one
+network setup (`--network=none`): about 15500 test cases run, and 8 fail. The
+memory use that a container reports is zero.
 
 See [the compatibility list](COMPATIBILITY-MACOS.md) for the images that we
 tried, the system call tests, the results, and the setup that each image
