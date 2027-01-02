@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# mkrootfs.sh OUT: builds the syscall test binaries of subset.txt for Linux
-# (in the Docker build container of `make`), and makes OUT/rootfs: the
-# ubuntu:22.04 image with the merged runfiles of the tests in /runfiles.
+# mkrootfs.sh OUT [LIST]: builds the syscall test binaries that the file
+# LIST names (default: subset.txt) for Linux, in the Docker build container
+# of `make`, and makes OUT/rootfs: the ubuntu:22.04 image with the merged
+# runfiles of the tests in /runfiles.
 #
 # The tests are dynamically linked against the glibc of the build container
 # (Ubuntu 22.04), so the root filesystem is ubuntu:22.04.
@@ -26,7 +27,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "${HERE}/../../.." && pwd)"
 cd "${REPO}"
 
-TESTS=$(tr "\n" " " < "${HERE}/subset.txt")
+TESTS=$(tr "\n" " " < "${2:-${HERE}/subset.txt}")
 TARGETS=$(for t in ${TESTS}; do printf "//test/syscalls/linux:%s " "${t}"; done)
 
 # `make build` builds the targets, then fails to print their paths when

@@ -66,6 +66,13 @@ type file struct {
 	// regular is 0: not known. 1: a regular host file. -1: not one.
 	regular atomic.Int32
 
+	// ready is true for a host file that a kqueue does not take. epoll
+	// reports such a file as always ready. readyKqs are the kqueues that
+	// have user events for the file.
+	ready    atomic.Bool
+	readyMu  sync.Mutex
+	readyKqs []int
+
 	// posMu guards pos, the position in a memory file.
 	posMu sync.Mutex
 	pos   uint64
@@ -153,6 +160,7 @@ func (f *file) put() {
 	}
 	switch f.kind {
 	case fdHost:
+		f.readyForget()
 		// The standard files of this process stay open: this process
 		// writes its messages to them.
 		if f.host > 2 {

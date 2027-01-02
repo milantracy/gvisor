@@ -17,6 +17,8 @@
 package hvfhost
 
 import (
+	"slices"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -133,10 +135,16 @@ func doEpollCtl(epfd, op, fd int, evp uint64) int64 {
 	if host < 0 {
 		return lEPERM
 	}
+	chr := false
 	if f.kind == fdHost {
 		var st unix.Stat_t
-		if unix.Fstat(host, &st) == nil && (st.Mode&unix.S_IFMT == unix.S_IFREG || st.Mode&unix.S_IFMT == unix.S_IFDIR) {
-			return lEPERM
+		if unix.Fstat(host, &st) == nil {
+			switch st.Mode & unix.S_IFMT {
+			case unix.S_IFREG, unix.S_IFDIR:
+				return lEPERM
+			case unix.S_IFCHR:
+				chr = true
+			}
 		}
 	}
 	const ctlDel = 2
@@ -153,21 +161,82 @@ func doEpollCtl(epfd, op, fd int, evp uint64) int64 {
 		flags |= unix.EV_ONESHOT
 	}
 	rd, wr := events&(lEpollIn|lEpollRdhup) != 0, events&lEpollOut != 0
+	if chr && f.ready.Load() {
+		return readyCtl(e, f, rd, wr, flags, data)
+	}
 	ke := [1]hostKevent{{ident: uint64(host), filter: evfiltRead, flags: unix.EV_DELETE, udata: data}}
 	if rd {
 		ke[0].flags = flags
 	}
-	if _, errno := hostKeventCall(e.host, ke[:], nil, nil); errno != 0 && rd {
-		return lerr(errno)
+	_, errno := hostKeventCall(e.host, ke[:], nil, nil)
+	if errno == 0 || !rd {
+		ke[0].filter, ke[0].flags = evfiltWrite, unix.EV_DELETE
+		if wr {
+			ke[0].flags = flags
+		}
+		if _, errno = hostKeventCall(e.host, ke[:], nil, nil); !wr {
+			errno = 0
+		}
 	}
-	ke[0].filter, ke[0].flags = evfiltWrite, unix.EV_DELETE
-	if wr {
-		ke[0].flags = flags
+	if errno == unix.EINVAL && chr {
+		// A kqueue does not take some character devices, for example
+		// /dev/random. A read or a write of such a device does not wait.
+		f.ready.Store(true)
+		return readyCtl(e, f, rd, wr, flags, data)
 	}
-	if _, errno := hostKeventCall(e.host, ke[:], nil, nil); errno != 0 && wr {
+	if errno != 0 {
 		return lerr(errno)
 	}
 	return 0
+}
+
+// readyIdent returns the identifier of the user event that reports host as
+// ready for a read (wr 0) or a write (wr 1). The identifier 0 is the event
+// of userEvent.
+func readyIdent(host, wr int) uint64 {
+	return 1<<32 | uint64(host)<<1 | uint64(wr)
+}
+
+// readyCtl does epoll_ctl for a host file f that is always ready: each
+// event that the caller wants is a user event of the kqueue of e, in the
+// triggered state.
+func readyCtl(e, f *file, rd, wr bool, flags uint16, data uint64) int64 {
+	if rd || wr {
+		f.readyMu.Lock()
+		if !slices.Contains(f.readyKqs, e.host) {
+			f.readyKqs = append(f.readyKqs, e.host)
+		}
+		f.readyMu.Unlock()
+	}
+	for i, want := range [2]bool{rd, wr} {
+		id := readyIdent(f.host, i)
+		ke := [2]hostKevent{{ident: id, filter: evfiltUser, flags: unix.EV_DELETE}}
+		n := 1
+		if want {
+			ke[0].flags, ke[0].udata = flags, data
+			ke[1] = hostKevent{ident: id, filter: evfiltUser, fflags: unix.NOTE_TRIGGER, udata: data}
+			n = 2
+		}
+		if _, errno := hostKeventCall(e.host, ke[:n], nil, nil); errno != 0 && want {
+			return lerr(errno)
+		}
+	}
+	return 0
+}
+
+// readyForget removes the user events of f from the kqueues that have
+// them. A kqueue removes the events of a file at the close of the file,
+// but not these events.
+func (f *file) readyForget() {
+	f.readyMu.Lock()
+	defer f.readyMu.Unlock()
+	for _, kq := range f.readyKqs {
+		for wr := range 2 {
+			ke := [1]hostKevent{{ident: readyIdent(f.host, wr), filter: evfiltUser, flags: unix.EV_DELETE}}
+			hostKeventCall(kq, ke[:], nil, nil)
+		}
+	}
+	f.readyKqs = nil
 }
 
 const maxEvents = 64
@@ -202,12 +271,17 @@ func (t *gthread) doEpollWait(epfd int, out uint64, limit int, timeoutMs int64) 
 		cnt := 0
 		for i := range t.kev[:n] {
 			k := &t.kev[i]
-			if k.filter == evfiltUser {
+			if k.filter == evfiltUser && k.ident == 0 {
 				continue
 			}
 			eof := k.flags&unix.EV_EOF != 0
 			var events uint32
-			if k.filter == evfiltRead {
+			if k.filter == evfiltUser {
+				events = lEpollIn
+				if k.ident&1 != 0 {
+					events = lEpollOut
+				}
+			} else if k.filter == evfiltRead {
 				events = lEpollIn
 				if eof {
 					events |= lEpollRdhup | lEpollHup
