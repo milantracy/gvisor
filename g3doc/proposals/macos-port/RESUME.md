@@ -406,16 +406,16 @@ Next steps (code on `macos-port/hvf`). Keep this table current: change
 the status when a step starts or ends, and add the date when it is done.
 
 Status: `todo`, `doing`, `done`, `blocked` (give the cause), `user` (only
-the user can do it). Last update: 2027-01-01. Done: 1, 2, 3. Open: 4, 5,
-7, 9, 11. Blocked: 6, 8. For the user: 10.
+the user can do it). Last update: 2027-01-01. Done: 1, 2, 3, 4. Open: 5, 7,
+9, 11. Blocked: 6, 8. For the user: 10.
 
 | # | Step | Why | Needs | Status |
 |---|---|---|---|---|
 | 1 | Linux unit tests (`make unit-tests`) and the Linux system call tests on `systrap` | The RFC says that Linux behavior does not change. | Nothing more | done 2027-01-01: unit tests (see below), and the `systrap` system call tests on `jing@dev` (amd64): 1861 of 1861 targets pass on the branch (`dcbbd52308`) and on the base. Not run: system call tests on arm64, and on the KVM platform. |
 | 2 | Security review of `runsc/hvfhost` and `pkg/hvf`, the `_unsafe.go` files first | Layer 3 of the security model was "not reviewed". | Nothing | done 2027-01-01, by three AI reviewers (see below). A review by a security engineer is not done. |
 | 3 | Limit the XNU system calls of the host program | Layer 4: all of XNU was available to the host program. | Step 2 | done 2027-01-01: allow-list in `runsc/hvfhost/calls_darwin_arm64.go`. Not done: limits on arguments. |
-| 4 | Run more of the system call test binaries on `hvf` (60 of 254 run now) and repair `EpollTest.WatchOpenRandomDevice` (`epoll` for file types that `kqueue` does not take) | Compatibility data for the RFC | Nothing | todo |
-| 5 | Resource limits: a memory limit for one sandbox, and give back ranges under 1 MiB after a time | Layer 7 is "weaker": there are no limits. | Nothing | todo |
+| 4 | Run all system call test binaries on `hvf`, and repair `EpollTest.WatchOpenRandomDevice` | Compatibility data for the RFC | Nothing | done 2027-01-01 (`cc29c77328`): all 266 binaries, 15575 cases, 15221 pass, 346 skip, 8 fail. `epoll` and tagged pointers (TBI0) repaired. Not repaired: memory use is zero (3 cases, see step 5); `affinity_test` (5 cases, the order of the cases with 4 CPUs). Not run: 5 binaries that need files of the host, and the other variants of each test. |
+| 5 | Resource limits: a memory limit for one sandbox, and give back ranges under 1 MiB after a time. Also memory use numbers: `fstat` of a memory file gives 0 blocks, so `AnonPages` and `memory.current` are zero; the host program does not know when a page that `fallocate` freed is in use again | Layer 7 is "weaker": there are no limits. | Nothing | todo |
 | 6 | Benchmark against KVM on Linux arm64 | The RFC compares the design with KVM and has no KVM numbers. | A Linux arm64 machine with KVM | blocked: no machine (`jing@dev` is amd64) |
 | 7 | `clang-format` lint, and a line-by-line review of the merged `runsc` files | `make lint-cc` must pass for PRs. It does not run on the Mac. | Docker, on the Mac or on `jing@dev` | todo |
 | 8 | Split the branch into PRs with adversarial review: the per-OS splits that do not change Linux behavior first | Plan to merge in the RFC | The user's word (steps 1 and 2 are done) | blocked: the user wants PRs later |
